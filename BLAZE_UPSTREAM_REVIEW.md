@@ -112,42 +112,74 @@ fix still needs a reproducer before it goes upstream.
 
 ## Plan
 
-Send small, focused PRs to koreader/crengine, each with a minimal reproducer. A test EPUB or HTML
+The upstream maintainer's view of Kobalt's crengine changes (on the small-caps PR): many are heavy
+fixes for small problems, and some aren't worth maintaining. The plan is sorted with that in mind.
+Test for each PR: **if a fix needs a new type, cache, index or version bump for something no
+reader has reported, leave it out.** Write our own minimal fix rather than porting Blaze's when
+theirs has grown extra machinery.
+
+Send small, focused PRs to koreader/crengine. Each needs a minimal reproducer; a test EPUB or HTML
 file is enough where there is no test harness.
 
-1. **Crash and undefined-behaviour fixes**, about 6 PRs grouped by file:
-   - `lvimg.cpp`: PNG leak, GIF hardening, zero-size and overflow guards.
-   - `lvtinydom.cpp`: parse use-after-free, part count, `getSegmentRects`,
-     `UnregisterDocumentFonts(-1)`, `snprintf`, the stack array replaced by a reused
-     `std::vector`, `_percent` init.
-   - `lstridmap.cpp`: the name map fixes.
-   - `lvstream.cpp`: the ZIP `skip` offset.
-   - `mathml*`: the empty-script guard and the quote loop.
-   - `lvstsheet.cpp` and `lvrend.cpp` overflows: CSS numbers, legacy font size, 64-bit DPI
-     scaling and ratio products.
-   - `epubfmt.cpp`: the inflate limit and doubling growth.
+### Tier 1: send (small, obvious bugs in our own code)
 
-   These are low risk with no change in rendering.
-2. **Visible bugs.** Each needs a test file and a check on whether the cache or DOM version must be
-   bumped:
-   - The hanging-indent bug gets its own length type (`css_val_screen_px_hanging`). It touches
-     layout, so it needs a rendering-hash bump.
-   - The rest: `getPageDocumentRange`, IDPF key, `epub:type` tokens, per-slot `linear`, `Resize`,
-     cache index CRC, `writeIndex` result, corner-radius longhand, fallback reset, glyph-cache
-     head, U+FEFF, XPointer lookup with `findElementNameIndex`.
-   - UTF-16 surrogates and SVG-relative references are a bit larger. UTF-16 needs a DOM version
-     bump.
-3. **Larger layout changes** (discuss with the upstream maintainer first): collapsed borders
-   against adjacent cells, inline-box pagination, widows and orphans fallback, a nesting-depth
-   limit, a cap on name IDs.
-4. **Speedups.** Prototype each one and measure it with the `-O2` cold-render recipe and the
-   break-hash check:
-   - Cheap and safe: list numbering (currently n²), `findChildIndex` neighbour guess,
-     copy-on-write stylesheet `push`/`pop`, lazy hyphenation loading, ASCII script fast path,
-     search-folding buffer reuse.
-   - Medium: selector class index plus ancestor filter. Our profile shows selector matching at
-     11%.
-   - Image work, with a visual check: JPEG decoding at reduced scale, PNG one row at a time, WebP
-     header-only size.
-   - Skip: the shaped-word cache (we already rolled back our own), packed hyphenation, and
-     everything in the Kobalt-reader and partial-loading sections.
+Each fix is one to five lines, with no rendering change unless noted.
+
+- `lvstream.cpp`: ZIP `skip(abspos - m_outpos)`.
+- `lvtinydom.cpp`: parse use-after-free, part-count loops, `getSegmentRects` offset -1,
+  `UnregisterDocumentFonts(-1)`, `snprintf` for `char s[16]`, `LVTocItem` `_percent` init.
+- `mathml*`: the empty `lquote` loop, the `rquote` typo, the `<msup/>` empty-table guard.
+- `lvimg.cpp`: PNG `storage` leak; GIF `size_code` bound and copy-loop bound only.
+- `lstridmap.cpp`: `cr_realloc` on `new[]` arrays (use matching allocation).
+- `lvtextfm.cpp`: `lastWordSrcIndex` init.
+- Font code: fallback setters also clear `_nextFallbackFont`; glyph-cache `refresh()` checks
+  `head`; `getReplacementChar` case for U+FEFF.
+- `epubfmt.cpp`: `epub:type` token match, IDPF key whitespace, `EpubItem::nonlinear` init/copy.
+- `lvdocview.cpp`: `Resize` updates `m_dx`/`m_dy` before `setScreenSize`; `getPageDocumentRange`
+  end scan.
+- `lvstsheet.cpp`: corner-radius `h v` longhand; `<font size="-4">` signed arithmetic.
+- XPointer parsing uses `findElementNameIndex`.
+- **Hanging indent** (layout change, so check whether a rendering-hash bump is needed). The
+  inheritance code in `lvrend.cpp` (~11195) already copies the hanging bit from the parent; it
+  just never clears it. One `else` fixes it, costing at most 1px (as the existing trick does). No
+  new length type:
+
+  ```cpp
+  if ( parent_style->text_indent.value & 0x00000001 )
+      pstyle->text_indent.value |= 0x00000001;
+  else
+      pstyle->text_indent.value &= ~0x00000001;  // inherited em/% became raw px: odd px isn't "hanging"
+  ```
+
+### Tier 2: only if the fix stays tiny (hostile or corrupt input only)
+
+Real bugs that no normal book triggers. Send a one-liner if there is one; otherwise drop.
+
+- Integer overflows: CSS number parsing, 32-bit `scaleForRenderDPI` (widen to 64 bits).
+- `epubfmt.cpp` inflate: a plain output size cap. Don't rework the growth logic.
+- Cache files: `LVRendPageList::deserialize` count check; `cr3cache.inx` CRC order;
+  `writeIndex` checking `updateHeader()`. The cache is our own file, so these only matter on
+  corruption.
+- Rest of the GIF list (padding bytes, extension offsets, clear-code entry).
+- `LDOMNameIdMap` `Clear()`/copy-constructor leak (one-off per document).
+
+Leave out: `crFatalError` on a failed cache write (a policy choice, not a bug fix), the 64 KB
+stack array in `saveNodeData` (harmless on our platforms), the 16-bit name-ID wrap and a name-ID
+cap (needs more than 65K distinct element names).
+
+### Tier 3: drop or defer (raise only with a real book that shows the problem)
+
+- **Layout features:** collapsed borders against adjacent cells, inline-box pagination, the
+  widows/orphans fallback for oversized groups, a nesting-depth limit. crengine's table and
+  pagination code is simplified on purpose.
+- **Rare but real:** UTF-16 surrogate pairs (needs a DOM version bump), SVG-relative `<image>`
+  references. Wait for a user report.
+- **"Plausible, not traced" list:** drop all of it. The exception is HarfBuzz buffer re-entrancy
+  through fallback, which is worth tracing because it would be a genuine bug.
+- **Speedups:** the selector class index with ancestor filter, copy-on-write stylesheet
+  `push`/`pop`, lazy hyphenation loading, and the image decoding changes are new mechanism to
+  maintain, like the word cache we rolled back. Offer only trivial ones (n² list numbering,
+  `findChildIndex` neighbour guess, ASCII script fast path), and only with a measured gain on
+  ordinary books (`-O2` cold-render recipe plus the break-hash check).
+- Skip outright, as before: the shaped-word cache, packed hyphenation, and everything in the
+  Kobalt-reader and partial-loading sections.
