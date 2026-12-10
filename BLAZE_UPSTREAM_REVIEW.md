@@ -109,7 +109,7 @@ were re-checked for whether a real EPUB can trigger them, and five were reproduc
 - **Unreachable upstream:** the formatter's zero-width loop needs a character over 32 K px wide,
   and the nowrap text-node case needs Blaze's Bold Reading.
 - **Theoretical:** the JPEG `setjmp` pointer, and the mutable-node leak (no path shown).
-- **Small caps:** already covered on `sc-fixes`.
+- **Small caps:** already covered on `sc-fixes`, merged as [#764](https://github.com/koreader/crengine/pull/764).
 
 ## Plan
 
@@ -124,6 +124,24 @@ file is enough where there is no test harness. Tiers 1 to 3 are fixes, sorted by
 lists the speedups one by one and Tier 5 the new features; they need measurements and a design
 review first.
 
+### Upstream PRs so far
+
+Progress is tracked in [koreader/crengine#765](https://github.com/koreader/crengine/issues/765).
+As of 2026-12-11, five Tier 1 fixes are merged and no PR is open.
+
+| PR | Fix | Merged |
+| --- | --- | --- |
+| [#770](https://github.com/koreader/crengine/pull/770) | Corner-radius `h v` longhand, with `tests/border-radius.html` | 2026-12-10 |
+| [#769](https://github.com/koreader/crengine/pull/769) | MathML `<ms>` hang on empty `lquote`/`rquote`, plus the `rquote` typo | 2026-12-10 |
+| [#767](https://github.com/koreader/crengine/pull/767) | `getPageDocumentRange` end scan | 2026-12-08 |
+| [#768](https://github.com/koreader/crengine/pull/768) | `Resize` passes the new size to `setScreenSize` | 2026-12-07 |
+| [#766](https://github.com/koreader/crengine/pull/766) | Inherited odd-px hanging indent | 2026-12-07 |
+| [#764](https://github.com/koreader/crengine/pull/764) | Synthetic small caps improvements (`sc-fixes`, our own fix rather than Blaze's) | 2026-12-07 |
+
+**Next in Tier 1:** the `<msup/>` crash, which #769 didn't cover. After that come the remaining
+rare-markup items (`<font size="-4">`, `epub:type` tokens, IDPF key whitespace) and then the
+damaged-book fixes.
+
 ### Tier 1: send (bugs a real EPUB can trigger)
 
 Each fix is one to five lines, with no rendering change unless noted. Re-checked on 2026-12-07 for
@@ -131,7 +149,8 @@ whether book content can reach each one: "confirmed" means reproduced in the emu
 EPUB; the rest is from tracing the code. Items no book can reach moved to Tier 2.
 
 **Suggested order:** the hanging-indent, page-range and `Resize` fixes first, since ordinary books
-hit them; then the two MathML fixes (`ms` hang, `<msup/>` crash); then the rest. Attach the test
+hit them; then the two MathML fixes (`ms` hang, `<msup/>` crash); then the rest. Items marked
+**merged** are done (see the table above). Attach the test
 EPUB to each PR as the reproducer.
 
 **How the reproductions were done:** each case is a minimal one-chapter EPUB built with Python's
@@ -157,7 +176,7 @@ it no fonts register and `newDocView` crashes in `propsUpdateDefaults`.
 
 **Ordinary, valid books, with a visible effect:**
 
-- **Hanging indent** (confirmed). Any inherited `em`, `ex`, `ch` or `%` text-indent, such as
+- **Hanging indent** (confirmed; **merged**, [#766](https://github.com/koreader/crengine/pull/766)). Any inherited `em`, `ex`, `ch` or `%` text-indent, such as
   `div { text-indent: 1em }` around unstyled child blocks, renders as a hanging indent whenever
   it works out to an odd number of pixels, so at about half of all font sizes (1em is fine at
   22px and hanging at 23px). It's a layout change, so check whether a rendering-hash bump is
@@ -172,20 +191,21 @@ it no fonts register and `newDocView` crashes in `propsUpdateDefaults`.
       pstyle->text_indent.value &= ~0x00000001;  // inherited em/% became raw px: odd px isn't "hanging"
   ```
 
-- **`getPageDocumentRange` end scan** (`lvdocview.cpp`, confirmed). The page range includes the
+- **`getPageDocumentRange` end scan** (`lvdocview.cpp`, confirmed; **merged**,
+  [#767](https://github.com/koreader/crengine/pull/767)). The page range includes the
   next page's first line. With one link per line, `getPageLinks` reported the next page's first
   link on every page tested (8 of 8). That also affects page text and anything else built on the
   page range.
-- **`Resize` order** (`lvdocview.cpp`, confirmed). After a rotation or resize, `@media
+- **`Resize` order** (`lvdocview.cpp`, confirmed; **merged**, [#768](https://github.com/koreader/crengine/pull/768)). After a rotation or resize, `@media
   (min-/max-)device-width` queries are evaluated against an old size. With the fix applied, the
   result matched the current size after every resize. Needs a book whose CSS uses `device-width`.
 
 **Valid books, but rare markup:**
 
-- **MathML `<ms lquote="">` or `rquote=""`** (confirmed): an infinite loop, so the book hangs on
+- **MathML `<ms lquote="">` or `rquote=""`** (confirmed; **merged**, [#769](https://github.com/koreader/crengine/pull/769)): an infinite loop, so the book hangs on
   load. An empty quote is valid MathML (it suppresses the quote marks). Same fix: the `rquote`
   typo, which escapes the right quote with the left one (cosmetic).
-- **Corner radius `h v` longhand** (`lvstsheet.cpp`): valid CSS such as
+- **Corner radius `h v` longhand** (`lvstsheet.cpp`; **merged**, [#770](https://github.com/koreader/crengine/pull/770)): valid CSS such as
   `border-top-left-radius: 10px 20px` is dropped.
 - **`<font size="-4">`** (or lower): legacy HTML that should give the smallest size renders at the
   largest (unsigned `3 - 4` wraps and clamps to 7). Needs the `<font>` tag; `-1` to `-3` are fine.
@@ -205,7 +225,7 @@ it no fonts register and `newDocView` crashes in `propsUpdateDefaults`.
 
 **Damaged or invalid books only:**
 
-- **`<msup/>` with no children** (confirmed): segfault in
+- **`<msup/>` with no children** (confirmed; not sent yet, next up): segfault in
   `MathML_fixupTableLayoutForRenderedWidths` (`table[0][0]`). Invalid MathML, but a crash.
 - **Parse use-after-free** (`lvtinydom.cpp`): when the OPF, NCX, nav or page-map file fails
   `CheckFormat` (empty, under 30 characters, or with no XML declaration and no `xmlns`).
@@ -367,8 +387,7 @@ greedy render put selector matching at about 11% and HarfBuzz shaping at about 3
 ### Tier 5: new features that fit KOReader (need a proper design review)
 
 These are real features rather than fixes, and each needs a design review before any code goes
-upstream. The upstream maintainer can't do that review in the coming months, so they are listed
-here to keep this document complete. For each one, the first step is an issue or design note, not
+upstream.  For each one, the first step is an issue or design note, not
 a PR.
 
 - **Flexbox** (`display: flex` and `inline-flex`; `flex_rows.inc`, `css_d_flex`, `Blaze:` comments
