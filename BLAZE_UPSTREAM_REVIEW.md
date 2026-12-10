@@ -120,7 +120,9 @@ reader has reported, leave it out.** Write our own minimal fix rather than porti
 theirs has grown extra machinery.
 
 Send small, focused PRs to koreader/crengine. Each needs a minimal reproducer; a test EPUB or HTML
-file is enough where there is no test harness.
+file is enough where there is no test harness. Tiers 1 to 3 are fixes, sorted by priority. Tier 4
+lists the speedups one by one and Tier 5 the new features; they need measurements and a design
+review first.
 
 ### Tier 1: send (bugs a real EPUB can trigger)
 
@@ -247,6 +249,7 @@ Real bugs that no normal book triggers. Send a one-liner if there is one; otherw
   `writeIndex` checking `updateHeader()`. The cache is our own file, so these only matter on
   corruption.
 - Rest of the GIF list (padding bytes, extension offsets, clear-code entry).
+- WebP: check `WebPAnimDecoderNew` for null before `WebPAnimDecoderGetInfo` (`lvimg.cpp` ~1757).
 - `LDOMNameIdMap` `Clear()`/copy-constructor leak (one-off per document).
 
 Leave out: `crFatalError` on a failed cache write (a policy choice, not a bug fix), the 64 KB
@@ -262,10 +265,141 @@ cap (needs more than 65K distinct element names).
   references. Wait for a user report.
 - **"Plausible, not traced" list:** drop all of it. The exception is HarfBuzz buffer re-entrancy
   through fallback, which is worth tracing because it would be a genuine bug.
-- **Speedups:** the selector class index with ancestor filter, copy-on-write stylesheet
-  `push`/`pop`, lazy hyphenation loading, and the image decoding changes are new mechanism to
-  maintain, like the word cache we rolled back. Offer only trivial ones (n² list numbering,
-  `findChildIndex` neighbour guess, ASCII script fast path), and only with a measured gain on
-  ordinary books (`-O2` cold-render recipe plus the break-hash check).
-- Skip outright, as before: the shaped-word cache, packed hyphenation, and everything in the
-  Kobalt-reader and partial-loading sections.
+- **Speedups and new features:** see Tiers 4 and 5. They are kept there so the list stays
+  complete, but none is a priority.
+- Skip outright: everything in the Kobalt-reader and partial-loading sections.
+
+### Tier 4: speedups worth a closer look
+
+Every item here is new code to maintain, so none goes upstream without a measured gain on ordinary
+books. Measure with the `-O2` cold-render recipe, and use the break-hash check to show that line
+breaks don't change. Blaze's figures are single trials of one operation, on a Kobo Clara BW, the Qt
+emulator or a Mac. They are not whole-book gains. For comparison, our 2026-10-22 profile of a
+greedy render put selector matching at about 11% and HarfBuzz shaping at about 37%.
+
+**Small, local changes (try these first):**
+
+- **List numbering** (`getListItemCounters`, `lvtinydom.cpp`/`lvrend.cpp`): numbers each list once,
+  instead of counting the previous siblings for every item (n² → n). This only matters for lists
+  with thousands of items, such as an index or glossary. Not measured.
+- **`findChildIndex` neighbour guess** (`lvtinydom.cpp`): tries the slots next to the last result
+  before it scans. This helps flat books with thousands of paragraphs in one body. A wrong guess
+  costs only the normal scan. Not measured.
+- **ASCII script lookup** (`lvtextfm.cpp`): skips `hb_unicode_script` for ASCII in `measureText` and
+  `addLine` (letters are Latin, everything else Common). Not measured.
+- **Search folding** (`flushFindTextCanonicalUnits`, `lvtinydom.cpp`): reuses the combining-mark
+  buffer instead of freeing it at every segment, and takes a fast path for printable ASCII. On a
+  Mac, building the search text took 68 → 35 ms for *Moby-Dick* and 201 → 107 ms for *War and
+  Peace*, with the same output.
+- **Opaque black glyph blend** (`LVColorDrawBuf::Draw`, 32-bit buffers): for opaque black ink, the
+  background weight is exactly 256 minus the coverage. Painting took 5–10% less CPU in the
+  emulator, with the same pixels. First check which buffer depth KOReader actually paints into.
+- **Overlap check early exit** (`LVHorizontalOverlapMeasurementDrawBuf::Draw`): stops scanning a
+  glyph row at the first ink. Same result. Not measured.
+- **Glyph cache buckets** (`LVFontLocalGlyphCache`): 32 hash buckets per local cache, built from the
+  existing list links. In one probe, 9,744 entries were inspected instead of 169,026. The
+  `refresh()` head/tail fix is listed separately (Tier 2).
+- **Cache staleness in `ldomDataStorageManager::compact`:** marks the cache file stale only when the
+  chunk being dropped hasn't been saved yet. Upstream marks it on every compact, so in a book over
+  its storage limit every page turn restarts the staged save, which then writes nothing: 82 steps
+  and about 5 ms on a Mac for a book of 160,000 elements. This is small and close to a bug fix;
+  first check that KOReader's storage limits let a real book hit it.
+
+**Medium: new mechanism, with a gain on some books:**
+
+- **Selector class index plus ancestor filter** (`css_class_index.cpp`, `css_ancestors.cpp`,
+  `lvstsheet.cpp`): the same idea as Blink's RuleSet and WebKit's SelectorFilter. A node visits only
+  the selectors for its own classes plus the class-less ones, and a quick ancestor check rejects a
+  selector before the full match. Opening a fixture with many class rules took about 1/7 less CPU;
+  ordinary books gained little. The cascade order must be kept exactly.
+- **Copy-on-write stylesheet `push`/`pop`:** upstream copies every selector chain twice per
+  DocFragment. Blaze records the count on `push` and copies only on the first change. This helps
+  books with hundreds of fragments and a large stylesheet. Not measured.
+- **Lazy hyphenation loading** (`TextLangCfg::getDefaultHyphMethod`): patterns load on first use,
+  not for every `lang` tag seen. This helps books that tag a few foreign words. The first use is
+  not thread-safe; KOReader formats on one thread.
+- **Line-break reuse on reflow** (`paragraphBreaks`, `lvtextfm.cpp`): keeps libunibreak results for
+  recent single-text-node paragraphs, so a width or font-size change doesn't run it again. About
+  6% on a fixture; too small to see on an ordinary book.
+- **Spine-item rows** (`child_rows.cpp`): `elementFromPoint` and `DrawDocument` binary-search the
+  spine items instead of testing each one. A page turn took a flat 3.1 ms, against 6.8 ms (at 2%)
+  to 26.6 ms (at 95%) with the walk, in a debug build of a 400,000-element book over its storage
+  limit. It is large, and matters only for books that exceed the storage limit.
+- **Short RTL run cache and single-glyph cache per face** (`fast_shaping.inc`): changing the font
+  size on a Hebrew fixture took about 12% less CPU, and about 1M shaping calls were avoided on a
+  Japanese reflow. It raises the same invalidation questions as the word cache we rolled back.
+
+**Images (the output isn't pixel-identical, so each needs a visual check on real books):**
+
+- **JPEG at reduced scale:** decodes at 1/2, 1/4 or 1/8 when the image is drawn at that size or
+  smaller, and scales each row as it arrives. This cut about a quarter of the decode-and-scale
+  CPU for large covers and photos. It needs two new decoder callbacks.
+- **PNG one row at a time** (non-interlaced only): peak memory fell from 61 to 30 MiB with the same
+  pixels. A decode that fails partway behaves differently.
+- **WebP header-only size:** reads the size from the first 64 bytes instead of the whole file, and
+  decodes still images with `WebPDecode` at a reduced size. Separately, our `LVWebpImageSource`
+  calls `WebPAnimDecoderGetInfo` without checking that `WebPAnimDecoderNew` returned non-null
+  (`lvimg.cpp` ~1757). That check is a Tier 2 one-liner on its own.
+- **SVG size from the root element:** when `width`/`height` are plain numbers or px, the size comes
+  from the first 1 KB and LunaSVG isn't run until the image is drawn. *Calculus Made Easy* (2,273
+  MathJax SVGs) opened in 122 ms instead of 211 ms. A broken SVG with a valid root then draws blank
+  instead of the 16×16 placeholder.
+
+**Font registration (needs KOReader-side work too):**
+
+- **`RegisterStaticFontFace`:** registers a face from known family, weight and style without
+  opening the file, which opens when text first needs it. A Latin book then never opens a large
+  CJK collection. KOReader already caches font metadata that could feed it. Not measured.
+- **Archive opened once:** `LoadDocument` and `ImportEpubDocument` can take an already-open
+  archive, which saves one central-directory read. Small, and not measured.
+
+**Skip:**
+
+- The shaped-word cache: we rolled back our own on 2026-10-26, and Blaze turns theirs on only for
+  books over 250,000 characters.
+- Packed hyphenation: a new file format and build step. It loaded German 95% faster on a Clara BW;
+  revisit only if pattern load time is reported.
+- Reusing an open font for the catalog, and the content-addressed font directory: both fit Kobo's
+  font setup, not ours.
+- The NCX page-list parse: we already read `ncx/pageList`; Blaze only skips building the `navMap`
+  DOM.
+
+### Tier 5: new features that fit KOReader (need a proper design review)
+
+These are real features rather than fixes, and each needs a design review before any code goes
+upstream. The upstream maintainer can't do that review in the coming months, so they are listed
+here to keep this document complete. For each one, the first step is an issue or design note, not
+a PR.
+
+- **Flexbox** (`display: flex` and `inline-flex`; `flex_rows.inc`, `css_d_flex`, `Blaze:` comments
+  in `lvrend.cpp` and `lvstsheet.cpp`). Rows support wrapping, grow and shrink, `flex-basis`,
+  percentage widths, `gap`, main-axis alignment, single-line cross-axis alignment and auto margins.
+  Forward columns stack their children. `@supports (display: flex)` stays false, because general
+  nested layouts and splitting side-by-side items across pages aren't supported. Newer EPUBs use
+  flex for figure and caption rows and similar layouts, which we render as plain blocks today, so
+  this is probably the most useful feature on the list. Pagination of flex rows is the part that
+  needs the most review.
+- **Vertical writing** (`writing-mode: vertical-rl`; `extensions/vertical/`, adapted from
+  m-tky/crengine). It covers Japanese vertical text with upright and rotated glyphs, ruby,
+  `text-emphasis`, tate-chu-yoko and logical properties. Each page records its own writing mode,
+  so a horizontal section in a vertical book gets horizontal pages. `vertical-lr` and the sideways
+  modes are missing. This is very large: it touches `lvrend`, `lvtextfm`, `lvfntman`,
+  `lvpagesplitter` and `lvdocview`, and the frontend would need to handle page direction and hit
+  testing.
+- **`object-fit: contain`** for images (Blaze lists it as a bug fix): adds a computed-style field and
+  fits and centres the image inside its box at paint time, without changing line layout. This is
+  the smallest item here, and could move earlier if a book shows the problem.
+- **EPUB manifest fallbacks** (`spine_fallback.h`): a spine item in a format we can't read follows
+  its manifest `fallback` chain, and links to the original item still reach the chapter. It is
+  self-contained in `epubfmt.cpp`. The feature is valid EPUB but rarely used.
+- **Thai emergency line breaks** (`insideThaiLetterGroup`, `lvtextfm.cpp`): when a Thai line has no
+  legal break, it breaks between letter groups rather than inside one. Small. Check it against our
+  current Thai handling first.
+- **Images in navigation labels** (`nav_labels.h`): a TOC entry that holds only an image takes its
+  label from `alt` or `title`, and keeps the image path. Showing the image would need frontend
+  work.
+- **DTBook spine items** (`application/x-dtbook+xml`) in EPUB 2: small, and rare.
+
+Not listed: Blaze's reader-policy options (paragraph defaults, optical-size setting, light-weight
+policy, dropping margin-only pages, relative font sizes) and partial loading. They serve Kobalt's
+own reader and don't fit KOReader's settings.
