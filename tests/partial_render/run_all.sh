@@ -57,6 +57,9 @@ SCENARIOS=(
     "fn-long-separate --from-font 28 --to-font 18"
     "fn-contexts-separate --from-font 20 --to-font 34 --page 480x640"
     "large-separate --from-font 30 --to-font 24"
+    "margins --block-flags 0x03375131"
+    "margins --first-open --block-flags 0x03375131"
+    "basic --first-open --block-flags 0x03375131"
 )
 
 failed=0
