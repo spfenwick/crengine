@@ -2746,6 +2746,11 @@ private:
     // Support for partial rerendering
     bool _rerendering_delayed; // when render props changed, but no rerendering yet (can be reset by frontend once dealt with)
     bool _partial_rerendering_enabled; // toggable by frontend
+    // Set when the document was opened with a partial rendering (only placeholder
+    // estimated layout for DocFragments not yet rendered), and no full rendering has
+    // been done since: the cache file must then not claim a valid rendering.
+    bool _partial_first_render;
+    void renderPartialFirst( LVRendPageList * pages, int y0, int width );
     int  _partial_rerendering_usable_left_overflow;
     int  _partial_rerendering_usable_right_overflow;
     lUInt32 _partial_rerenderings_count;
@@ -2992,7 +2997,10 @@ public:
                                  int def_interline_space, CRPropRef props );
 
     // Support for partial rerendering
-    bool canBePartiallyRerendered();
+    bool canBePartiallyRerendered( bool check_cache_file=true );
+    /// true when the document was opened with a partial rendering, and has not
+    /// been fully rendered since (page count and positions are estimates)
+    bool isPartialFirstRender() { return _partial_first_render; }
     bool enablePartialRerendering( bool enable );
     bool isPartialRerenderingEnabled() {
         return _partial_rerendering_enabled;
