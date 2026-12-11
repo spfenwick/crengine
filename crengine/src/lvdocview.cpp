@@ -3186,6 +3186,13 @@ void LVDocView::Render(int dx, int dy, LVRendPageList * pages) {
 			m_section_bounds_valid = false;
 			fontMan->gc();
 		}
+		if ( m_doc->isPartialFirstRender() && m_swapDone ) {
+			// Partial first rendering (placeholders only): save the DOM to the cache file
+			// now (with an invalid rendering hash), as it won't be when closing (see
+			// ldomDocument::updateMap()).
+			CRTimerUtil infinite;
+			swapToCache(infinite);
+		}
 		m_is_rendered = true;
 		//CRLog::debug("Making TOC...");
 		//makeToc();
