@@ -387,8 +387,8 @@ static void listPages(const char * name, const std::vector<PageRec> & pages) {
     printf("%s pages:\n", name);
     for (size_t i = 0; i < pages.size(); i++) {
         const PageRec & r = pages[i];
-        printf("  %4zu frag %3d.%-3d y=%-7d h=%-4d fn=%-8s %s .. %s%s%s\n", i, r.fragment, r.index_in_fragment,
-               r.y, r.h, r.footnotes.c_str(), r.start.c_str(), r.end.c_str(),
+        printf("  %4zu frag %3d.%-3d y=%-7d h=%-4d flow=%-2d fn=%-8s %s .. %s%s%s\n", i, r.fragment, r.index_in_fragment,
+               r.y, r.h, r.flow, r.footnotes.c_str(), r.start.c_str(), r.end.c_str(),
                r.footnotes_detail.empty() ? "" : "  footnotes:", r.footnotes_detail.c_str());
     }
 }
