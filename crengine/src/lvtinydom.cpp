@@ -3974,6 +3974,7 @@ ldomDocument::ldomDocument()
 , _partial_rerendering_fake_node_style_hash(0)
 , _rendered_fragments(16)
 , _doc_pages(NULL)
+, _partial_footnotes(64)
 #endif
 , lists(100)
 , _parsingDocFragmentIdx(-1)
@@ -4026,6 +4027,7 @@ ldomDocument::ldomDocument( ldomDocument & doc )
 , _partial_rerendering_fake_node_style_hash(0)
 , _rendered_fragments(16)
 , _doc_pages(NULL)
+, _partial_footnotes(64)
 #endif
 , _container(doc._container)
 , lists(100)
@@ -5035,6 +5037,7 @@ ldomDocument::~ldomDocument()
     // keeping alive some font instances (eg. for initial-letter).
     // Drop them before unregistering document fonts.
     clearRendBlockCache();
+    clearPartialFootNotes();
 #endif
     _def_font.Clear();
     _fonts.clear();
@@ -5422,6 +5425,7 @@ bool ldomDocument::enablePartialRerendering( bool enable ) {
         _partial_rerenderings_count = 0;
         _rerendering_delayed = false;
         _rendered_fragments.clear();
+        clearPartialFootNotes();
         _nodeStyleHash = 0; // have it recomputed
         if ( did_some_partial_rerenderings ) {
             // Some partial rerenderings did happen: the rendering info
@@ -5438,6 +5442,129 @@ bool ldomDocument::enablePartialRerendering( bool enable ) {
     return _partial_rerendering_enabled;
 }
 
+void ldomDocument::clearPartialFootNotes() {
+    LVHashTable<lString32, PartialFootNote *>::iterator it = _partial_footnotes.forwardIterator();
+    LVHashTable<lString32, PartialFootNote *>::pair * p;
+    while ( (p = it.next()) )
+        delete p->value;
+    _partial_footnotes.clear();
+}
+
+// Remember the content lines of the in-page footnotes met when rendering this
+// DocFragment, with positions relative to its top.
+void ldomDocument::savePartialFootNotes( LVRendPageContext & context, ldomNode * fragment, int fragment_top ) {
+    LVHashTable<lString32, LVFootNoteRef>::iterator it = context.getFootNotes().forwardIterator();
+    LVHashTable<lString32, LVFootNoteRef>::pair * p;
+    while ( (p = it.next()) ) {
+        LVFootNote * note = p->value.get();
+        if ( !note || note->empty() )
+            continue; // a link to a footnote whose content was not met here
+        PartialFootNote * pfn = _partial_footnotes.get( p->key );
+        if ( !pfn ) {
+            pfn = new PartialFootNote();
+            _partial_footnotes.set( p->key, pfn );
+        }
+        pfn->fragment_data_index = fragment->getDataIndex();
+        pfn->rendering_hash = _doc_rendering_hash;
+        pfn->starts.clear();
+        pfn->heights.clear();
+        pfn->flags.clear();
+        for ( int i=0; i < note->length(); i++ ) {
+            LVRendLineInfo * line = note->getLine(i);
+            pfn->starts.add( line->getStart() - fragment_top );
+            pfn->heights.add( line->getHeight() );
+            pfn->flags.add( line->getFlags() & ~(RN_SPLIT_FOOT_LINK) );
+        }
+    }
+}
+
+// Give the footnotes linked from this DocFragment, but located in other DocFragments
+// (that have been partially rerendered for the current rendering), their content.
+// 'next_fragments_shift_y' is how much the DocFragments after this one will be shifted
+// once this one's rerendering is applied: our new pages will be inserted with positions
+// already final, so footnotes located after this one must get their final position.
+void ldomDocument::addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment, int next_fragments_shift_y ) {
+    lString32Collection ids;
+    context.getEmptyFootNoteIds( ids );
+    for ( int i=0; i < ids.length(); i++ ) {
+        PartialFootNote * pfn = _partial_footnotes.get( ids[i] );
+        if ( !pfn || pfn->rendering_hash != _doc_rendering_hash )
+            continue;
+        if ( pfn->fragment_data_index == (lUInt32)fragment->getDataIndex() )
+            continue; // stale: would have been met when rendering this fragment
+        ldomNode * other = getTinyNode( pfn->fragment_data_index );
+        if ( !other )
+            continue;
+        lvRect rc;
+        other->getAbsRect( rc );
+        int top = rc.top;
+        if ( other->getParentNode() == fragment->getParentNode() && other->getNodeIndex() > fragment->getNodeIndex() )
+            top += next_fragments_shift_y;
+        for ( int l=0; l < pfn->starts.length(); l++ ) {
+            int start = top + pfn->starts[l];
+            context.addExternalFootNoteLine( ids[i], start, start + pfn->heights[l], pfn->flags[l] );
+        }
+    }
+}
+
+static ldomNode * getDocFragmentOf( ldomNode * node ) {
+    while ( node && !node->isRoot() ) {
+        if ( node->isElement() && node->getNodeId() == el_DocFragment )
+            return node;
+        node = node->getParentNode();
+    }
+    return NULL;
+}
+
+// Partially rerender (if not yet done) the DocFragments that contain in-page footnotes
+// linked from this one. This must happen before rendering this one, as rerendering
+// a previous DocFragment would shift it.
+void ldomDocument::partialRenderLinkedFootNotesFragments( ldomNode * fragment ) {
+    if ( !getDocFlag(DOC_FLAG_ENABLE_FOOTNOTES) )
+        return;
+    LVArray<ldomNode *> targets;
+    // Walk this fragment's elements looking for <a href="#...">
+    ldomNode * node = fragment;
+    while ( node ) {
+        if ( node->isElement() ) {
+            if ( node->getNodeId() == el_a && node->hasAttribute(LXML_NS_ANY, attr_href) ) {
+                lString32 href = node->getAttributeValue(LXML_NS_ANY, attr_href);
+                css_style_ref_t style = node->getStyle();
+                if ( href.firstChar() == '#' && !(!style.isNull() && STYLE_HAS_CR_HINT(style, NOTEREF_IGNORE)) ) {
+                    lUInt32 idx = findAttrValueIndex( href.c_str() + 1 );
+                    ldomNode * target = idx != (lUInt32)-1 ? getNodeById( idx ) : NULL;
+                    ldomNode * target_frag = target ? getDocFragmentOf( target ) : NULL;
+                    if ( target_frag && target_frag != fragment && targets.indexOf(target_frag) < 0
+                            && _rendered_fragments.get(target_frag->getDataIndex()) != _doc_rendering_hash ) {
+                        // Is the target (or one of its ancestors) an in-page footnote?
+                        // (Styles there are those from the previous rendering, but this
+                        // hint shouldn't depend on what is changed by rendering settings.)
+                        for ( ldomNode * n = target; n && n != target_frag; n = n->getParentNode() ) {
+                            css_style_ref_t ts = n->isElement() ? n->getStyle() : css_style_ref_t();
+                            if ( !ts.isNull() && STYLE_HAS_CR_HINT(ts, FOOTNOTE_INPAGE) ) {
+                                targets.add( target_frag );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if ( node->getChildCount() > 0 ) {
+                node = node->getChildNode(0);
+                continue;
+            }
+        }
+        // Next node in document order, not leaving the fragment
+        while ( node && node != fragment && node->getNodeIndex() == (int)node->getParentNode()->getChildCount() - 1 )
+            node = node->getParentNode();
+        if ( !node || node == fragment )
+            break;
+        node = node->getParentNode()->getChildNode( node->getNodeIndex() + 1 );
+    }
+    for ( int i=0; i < targets.length(); i++ )
+        partialRender( targets[i] );
+}
+
 bool ldomDocument::partialRender( ldomNode * node ) {
     // printf("partialRender %x? %x != %x)\n", node->getDataIndex(), _rendered_fragments.get(node->getDataIndex()), _doc_rendering_hash);
     if ( _rendered_fragments.get(node->getDataIndex()) == _doc_rendering_hash ) {
@@ -5445,6 +5572,10 @@ bool ldomDocument::partialRender( ldomNode * node ) {
         return false;
     }
     _rendered_fragments.set(node->getDataIndex(), _doc_rendering_hash);
+
+    // Have the DocFragments holding in-page footnotes linked from this one rerendered
+    // first, so we can show these footnotes in our pages.
+    partialRenderLinkedFootNotesFragments( node );
 
     // As the reference absolute y (start of the height section what we'll be replacing),
     // we use the previous DocFragment bottom. DocFragments can be separated by some
@@ -5529,25 +5660,19 @@ bool ldomDocument::partialRender( ldomNode * node ) {
         pfmt.push();
     }
     _renderedBlockCache.restoreSize(); // Restore original cache size
+    savePartialFootNotes( context, node, base_y );
+    {
+        // The DocFragment is now at base_y (its relative y will be fixed below to keep it there)
+        RenderRectAccessor fmt( node );
+        addPartialFootNotes( context, node, base_y + fmt.getHeight() - orig_rc.bottom );
+    }
     context.Finalize(); // build the new pages
-        // As-is, newpages may contain in-page footnotes, but only those found in this same
-        // DocFragment. Those in a later DocFragment won't be found, and so won't be shown.
-        // We would have liked to include them: for each href= met when rendering this DocFragment
-        // (they are available as the keys of the private context.footNotes), we would need to
-        // find out the DocFragment nodes that contain these targets, and partially render each
-        // of them, to pick out their footnotes and somehow forward them into our 'context' here
-        // so they are included when making the pages of this DocFragment by context.Finalize().
-        // This feels complicated (mostly, the part of adjusting the y/h of all the fragments
-        // we may met, before or after this one (and if before, re-adjusting this one), and we
-        // would need to update all the footnotes lines y/h of all the fragment we have already
-        // partially rerendered (or discard them if simpler).
-        // Moreover, we can't know if a href= will really link to a footnote before rendering
-        // its target DocFragment: it could be a link to another chapter, and we would partially
-        // render this whole chapter (and if on an in-book ToC, linking to all the chapters, we
-        // would be partially rerender the whole book!)
-        // So, sadly, but to be safe and quick, we won't do this complicated work: we will miss
-        // some in-page footnotes when doing partial rerenderings (but we'll meet them back on
-        // the next full rerendering).
+        // In-page footnotes located in other DocFragments are included: these DocFragments
+        // have been partially rerendered first (by partialRenderLinkedFootNotesFragments()),
+        // and their footnotes lines have been added by addPartialFootNotes().
+        // Remaining difference with a full rendering: footnotes delayed at the end of the
+        // previous DocFragment are not carried over to our first page (they stay on a
+        // footnotes-only page at the end of the previous DocFragment).
 
     // Reset this DocFragment relative y to our expected value
     {
