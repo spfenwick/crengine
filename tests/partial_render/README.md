@@ -59,7 +59,9 @@ appends a stylesheet.
 Besides comparing the final pages, the tool checks that each page drawn while
 visiting the chapters looked the same as in its final state ("first-draw"
 differences), which would show a page drawn with stale content before being
-corrected.
+corrected. With `-separate` books in the default sequential order, the notes
+file is visited last, so this also checks pages whose footnotes were laid out
+on their own (the notes file not yet rerendered) against their final state.
 
 `--help` lists the other options (page size, margins, font sizes, visit order, `--no-chapter-breaks`,
 `--no-footnotes`).

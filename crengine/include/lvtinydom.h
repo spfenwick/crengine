@@ -1074,6 +1074,8 @@ public:
     void initNodeRendMethodRecursive();
     /// init render method for the whole subtree
     void initNodeStyleRecursive( LVDocViewCallback * progressCallback );
+    /// same, for a subtree inside the DocFragment with index docFragmentIdx
+    void initNodeStyleRecursive( LVDocViewCallback * progressCallback, int docFragmentIdx );
 
     /// gather snippets from all stylesheets involved that this node would match
     void gatherStylesheetMatchingRulesets(const lString8 & css, bool include_document_stylesheets, lString8Collection & matches);
@@ -2751,20 +2753,37 @@ private:
     // mapping of DocFragment node dataIndex to the _doc_rendering_hash that this docFragment is currently rendered for
     LVHashTable<lUInt32, lUInt32> _rendered_fragments;
     LVRendPageList * _doc_pages; // pointer to LVDocView's m_pages
-    // In-page footnotes content met when partially rerendering a DocFragment, so
-    // they can be shown in the pages of other DocFragments linking to them.
+    // In-page footnotes content met when partially rerendering a DocFragment, or
+    // laid out on their own, so they can be shown in the pages of other DocFragments
+    // linking to them.
     struct PartialFootNote {
-        lUInt32 fragment_data_index; // DocFragment containing the footnote
+        lUInt32 node_index;          // footnote node (with -cr-hint: footnote-inpage)
         lUInt32 rendering_hash;      // _doc_rendering_hash it was rendered for
-        LVArray<int> starts;         // lines, with start relative to the DocFragment top
+        LVArray<int> starts;         // lines, with start relative to the footnote node top
         LVArray<int> heights;
         LVArray<int> flags;
     };
     LVHashTable<lString32, PartialFootNote *> _partial_footnotes;
+    // Footnote nodes laid out on their own (their DocFragment not being rerendered):
+    // node data index => x of their parent content box, rendering hash
+    struct StandaloneFootNote {
+        int parent_content_x;
+        lUInt32 rendering_hash;
+        StandaloneFootNote() : parent_content_x(0), rendering_hash(0) {}
+        StandaloneFootNote(int x, lUInt32 h) : parent_content_x(x), rendering_hash(h) {}
+    };
+    LVHashTable<lUInt32, StandaloneFootNote> _standalone_footnotes;
     void clearPartialFootNotes();
-    void savePartialFootNotes( LVRendPageContext & context, ldomNode * fragment, int fragment_top );
-    void addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment, int next_fragments_shift_y );
-    void partialRenderLinkedFootNotesFragments( ldomNode * fragment );
+    void savePartialFootNotes( LVRendPageContext & context, ldomNode * fragment_parent );
+    void addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment );
+    void prepareLinkedFootNotes( ldomNode * fragment );
+    bool layoutFootNoteStandalone( ldomNode * fnode, ldomNode * fragment );
+public:
+    /// For partial rerendering: where to draw the content of a page footnote
+    /// located in the node 'node_index', 'start' being relative to this node's top:
+    /// gives the node to draw from and the doc_x/doc_y to pass to DrawDocument()
+    bool getFootNoteDrawPosition( lUInt32 node_index, int start, ldomNode * & draw_node, int & doc_x, int & doc_y );
+private:
 #endif
 
     lString32 _docStylesheetFileName;
