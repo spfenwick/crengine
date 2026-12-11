@@ -1,0 +1,52 @@
+#!/bin/bash
+# Generate the test EPUBs and run compare_partial_render over a set of scenarios.
+#
+# usage: run_all.sh PATH/TO/compare_partial_render [WORK_DIR]
+#
+# Fonts: set FONT_DIR to a directory holding LiberationSerif-{Regular,Bold,
+# Italic,BoldItalic}.ttf (default: /usr/share/fonts/truetype/liberation).
+# Exit status: 0 if every scenario produced identical pages, 1 otherwise.
+
+set -u
+TOOL=${1:?usage: run_all.sh PATH/TO/compare_partial_render [WORK_DIR]}
+WORK=${2:-${TMPDIR:-/tmp}/compare_partial_render}
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+FONT_DIR=${FONT_DIR:-/usr/share/fonts/truetype/liberation}
+
+python3 "$HERE/make_partial_render_test_epubs.py" "$WORK/epubs" > /dev/null || exit 2
+
+run() {
+    local book=$1; shift
+    "$TOOL" --css "$ROOT/cr3gui/data/html5.css" \
+        --font "$FONT_DIR/LiberationSerif-Regular.ttf" --font "$FONT_DIR/LiberationSerif-Bold.ttf" \
+        --font "$FONT_DIR/LiberationSerif-Italic.ttf" --font "$FONT_DIR/LiberationSerif-BoldItalic.ttf" \
+        --face "Liberation Serif" --cache-dir "$WORK/cache" --max-report 0 "$@" "$WORK/epubs/$book.epub"
+}
+
+SCENARIOS=(
+    "basic"
+    "basic --order shuffle"
+    "basic --from-font 28 --to-font 18 --page 758x1024"
+    "margins"
+    "short-chapters"
+    "footnotes-same"
+    "footnotes-same --order reverse"
+    "footnotes-separate"
+    "short-chapters --no-chapter-breaks"
+    "basic --no-chapter-breaks"
+)
+
+failed=0
+for s in "${SCENARIOS[@]}"; do
+    # shellcheck disable=SC2086
+    out=$(run $s 2>&1)
+    rc=$?
+    diffs=$(echo "$out" | grep -m1 '=>' | sed 's/^ *=> //')
+    case $rc in
+        0) printf "%-40s ok\n" "$s" ;;
+        1) printf "%-40s DIFFERENT: %s\n" "$s" "$diffs"; failed=1 ;;
+        *) printf "%-40s ERROR\n%s\n" "$s" "$out"; failed=1 ;;
+    esac
+done
+exit $failed
