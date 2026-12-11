@@ -422,6 +422,9 @@ class LVRendPageContext
     LVFootNote * curr_note;
     lString32 curr_note_id;
 
+    // Lines added with addExternalFootNoteLine() (owned here, as they are not in 'lines')
+    LVPtrVector<LVRendLineInfo> external_footnote_lines;
+
     // Note: a footnote indexed in 'footNotes' may have pointers to it stored in other
     // footnotes' actual_footnote. 'footNotes' is usually the only thing holding a
     // reference to a LVFootNote. If we replace with footNotes.set() an existing
@@ -562,6 +565,18 @@ public:
     lString32 getCurrentFootNoteId() {
         return curr_note_id;
     }
+
+    /// For partial rerendering: get the ids of footnotes that were linked
+    /// to, but whose content was not met (located in another DocFragment)
+    void getEmptyFootNoteIds( lString32Collection & ids );
+
+    /// For partial rerendering: add to the footnote 'id' a line of content
+    /// located elsewhere in the document. Unlike AddLine(), the line is not
+    /// added to the content flow to be split into pages.
+    void addExternalFootNoteLine( lString32 id, int starty, int endy, int flags );
+
+    /// For partial rerendering: access to the footnotes met
+    LVHashTable<lString32, LVFootNoteRef> & getFootNotes() { return footNotes; }
 
     /// returns page height
     int getPageHeight() { return page_h; }
