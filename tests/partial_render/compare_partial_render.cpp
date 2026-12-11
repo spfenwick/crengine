@@ -61,6 +61,7 @@ struct Options {
     bool time_first_page = false;
     std::string chapters;   // for --time-first-page: comma-separated fragment indexes
     int repeat = 3;
+    bool first_open = false; // partial rendering at first open, instead of after a font change
     std::vector<std::string> extra_css; // stylesheets appended to the main one
 };
 
@@ -109,11 +110,16 @@ static void usage() {
         "  --chapters LIST       with --time-first-page: fragment indexes (eg. 0,10,20), default\n"
         "                        first, middle and last\n"
         "  --repeat N            with --time-first-page: repetitions, fastest kept (default 3)\n"
+        "  --first-open          test (or time) the partial rendering done when opening the\n"
+        "                        book for the first time (font --from-font), instead of the\n"
+        "                        partial rerendering after a font change; with --to-font,\n"
+        "                        then draw the first page and change the font size\n"
         "  --list-pages          print the page lists of each rendering\n"
         "  -v                    verbose\n");
 }
 
 static bool parseArgs(int argc, char ** argv, Options & o) {
+    bool to_font_set = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&](const char * name) -> const char * {
@@ -131,7 +137,7 @@ static bool parseArgs(int argc, char ** argv, Options & o) {
         }
         else if (a == "--margin") o.margin = atoi(next("--margin"));
         else if (a == "--from-font") o.from_font = atoi(next("--from-font"));
-        else if (a == "--to-font") o.to_font = atoi(next("--to-font"));
+        else if (a == "--to-font") { o.to_font = atoi(next("--to-font")); to_font_set = true; }
         else if (a == "--order") o.order = next("--order");
         else if (a == "--no-chapter-breaks") o.no_chapter_breaks = true;
         else if (a == "--no-footnotes") o.footnotes = false;
@@ -145,10 +151,13 @@ static bool parseArgs(int argc, char ** argv, Options & o) {
         else if (a == "--time-first-page") o.time_first_page = true;
         else if (a == "--chapters") o.chapters = next("--chapters");
         else if (a == "--repeat") o.repeat = atoi(next("--repeat"));
+        else if (a == "--first-open") o.first_open = true;
         else if (a == "--extra-css") o.extra_css.push_back(next("--extra-css"));
         else if (!a.empty() && a[0] == '-') { fprintf(stderr, "unknown option %s\n", a.c_str()); return false; }
         else o.epub = a;
     }
+    if (o.first_open && !to_font_set)
+        o.to_font = o.from_font;
     if (o.order != "sequential" && o.order != "reverse" && o.order != "shuffle") return false;
     return !o.epub.empty() && !o.css_file.empty() && !o.fonts.empty();
 }
@@ -459,6 +468,100 @@ static bool loadView(LVDocView & view, const Options & o, const std::string & cs
     return true;
 }
 
+// Time opening the book for the first time (no cache) and drawing a chapter's first page,
+// with a partial first rendering and with a full one.
+static int timeFirstOpen(const Options & o, const std::string & css) {
+    LVColorDrawBuf buf(o.width, o.height, 32);
+    int nb_frags = 0;
+    {
+        LVDocView view(32);
+        if (!loadView(view, o, css)) {
+            fprintf(stderr, "cannot load %s\n", o.epub.c_str());
+            return 2;
+        }
+        nb_frags = (int)docFragments(view).size();
+        printf("fragments: %d, pages at font %d: %d\n", nb_frags, o.from_font, view.getPageCount(true));
+    }
+    std::vector<int> chapters;
+    if (o.chapters.empty()) {
+        chapters = {0, nb_frags / 2, nb_frags - 1};
+    } else {
+        for (const char * p = o.chapters.c_str(); *p; ) {
+            chapters.push_back(atoi(p));
+            p = strchr(p, ',');
+            if (!p) break;
+            p++;
+        }
+    }
+    printf("time to first page when opening the book for the first time, font %d (fastest of %d):\n",
+           o.from_font, o.repeat);
+    printf("  %-9s %8s %10s %14s %9s %14s %10s %14s\n", "fragment", "load ms", "partial:", "first page ms",
+           "pages", "next chap. ms", "full:", "first page ms");
+    printf("  %-9s %8s %10s %14s %9s %14s %10s %14s\n", "", "", "render ms", "", "(estim.)", "", "render ms", "");
+    for (int k : chapters) {
+        if (k < 0 || k >= nb_frags) continue;
+        double load_ms = 1e30, p_render = 1e30, p_first = 1e30, p_next = 1e30, f_render = 1e30, f_first = 1e30;
+        int est_pages = 0;
+        for (int r = 0; r < o.repeat; r++) {
+            for (int partial = 1; partial >= 0; partial--) {
+                ldomDocCache::clear();
+                LVDocView view(32);
+                setupView(view, o, css, o.from_font);
+                auto t0 = std::chrono::steady_clock::now();
+                if (!view.LoadDocument(o.epub.c_str()))
+                    return 2;
+                load_ms = std::min(load_ms, msSince(t0));
+                ldomDocument * doc = view.getDocument();
+                if (partial && !doc->enablePartialRerendering(true)) {
+                    fprintf(stderr, "partial rerendering could not be enabled before the first rendering\n");
+                    return 2;
+                }
+                t0 = std::chrono::steady_clock::now();
+                view.checkRender();
+                double render_ms = msSince(t0);
+                if (partial && !doc->isPartialFirstRender()) {
+                    fprintf(stderr, "the first rendering was not a partial one\n");
+                    return 2;
+                }
+                if (partial)
+                    est_pages = view.getPageCount(true);
+                ldomXPointer xp(docFragments(view)[k], 0);
+                t0 = std::chrono::steady_clock::now();
+                view.goToBookmark(xp);
+                buf.Clear(0xFFFFFF);
+                view.Draw(buf, false);
+                double first_ms = msSince(t0);
+                if (partial) {
+                    p_render = std::min(p_render, render_ms);
+                    p_first = std::min(p_first, first_ms);
+                    if (k + 1 < nb_frags) {
+                        ldomXPointer next_xp(docFragments(view)[k + 1], 0);
+                        t0 = std::chrono::steady_clock::now();
+                        view.goToBookmark(next_xp);
+                        buf.Clear(0xFFFFFF);
+                        view.Draw(buf, false);
+                        p_next = std::min(p_next, msSince(t0));
+                    }
+                }
+                else {
+                    f_render = std::min(f_render, render_ms);
+                    f_first = std::min(f_first, first_ms);
+                }
+            }
+        }
+        char next[32] = "-";
+        if (p_next < 1e29)
+            snprintf(next, sizeof(next), "%.1f", p_next);
+        printf("  %-9d %8.1f %10.1f %14.1f %9d %14s %10.1f %14.1f\n", k, load_ms, p_render, p_first,
+               est_pages, next, f_render, f_first);
+    }
+    printf("(load: parsing the book; partial: time of the first rendering (placeholders only), of\n"
+           " going to and drawing the chapter's first page, which renders it, then of drawing the\n"
+           " next chapter's first page; full: time of the full first rendering, then of going to\n"
+           " and drawing the page)\n");
+    return 0;
+}
+
 static int timeFirstPage(const Options & o, const std::string & css) {
     LVColorDrawBuf buf(o.width, o.height, 32);
     std::vector<int> chapters;
@@ -549,6 +652,57 @@ static int timeFirstPage(const Options & o, const std::string & css) {
     return 0;
 }
 
+// After a partial first open: close the book (which saves the cache file), then
+// reopen it from the cache, with and without partial rerendering enabled, and
+// compare with the full rendering. Returns the number of differences, -1 on error.
+static int firstOpenCacheCheck(const Options & o, const std::string & css, LVColorDrawBuf & buf,
+                               const std::vector<PageRec> & full) {
+    ldomDocCache::clear();
+    {
+        LVDocView view(32);
+        setupView(view, o, css, o.from_font);
+        if (!view.LoadDocument(o.epub.c_str()))
+            return -1;
+        if (!view.getDocument()->enablePartialRerendering(true))
+            return -1;
+        view.checkRender();
+        buf.Clear(0xFFFFFF);
+        view.Draw(buf, false);
+        view.close();
+    }
+    int total = 0;
+    for (int with_partial = 1; with_partial >= 0; with_partial--) {
+        LVDocView view(32);
+        setupView(view, o, css, o.from_font);
+        if (!view.LoadDocument(o.epub.c_str()))
+            return -1;
+        ldomDocument * doc = view.getDocument();
+        bool from_cache = doc->hasCacheFile();
+        if (with_partial && !doc->enablePartialRerendering(true))
+            return -1;
+        view.checkRender();
+        bool partial_first = doc->isPartialFirstRender();
+        std::vector<PageRec> pages;
+        if (with_partial) {
+            std::vector<DrawRec> draws;
+            if (visitAll(view, buf, o, draws) < 0)
+                return -1;
+        }
+        if (!capturePages(view, buf, pages, o, with_partial ? "reopen-partial" : "reopen-full"))
+            return -1;
+        printf("reopen %s partial rerendering: from cache %s, partial first rendering %s\n",
+               with_partial ? "with" : "without", from_cache ? "yes" : "no", partial_first ? "yes" : "no");
+        if (!from_cache || partial_first != (bool)with_partial) {
+            printf("  => unexpected\n");
+            total++;
+        }
+        int d = comparePages(with_partial ? "reopen-partial" : "reopen-full", pages, "full", full, o, false);
+        printf("  => %d differing page(s) with the full rendering\n", d);
+        total += d;
+    }
+    return total;
+}
+
 int main(int argc, char ** argv) {
     Options o;
     if (!parseArgs(argc, argv, o)) {
@@ -594,11 +748,11 @@ int main(int argc, char ** argv) {
 
     if (o.time_first_page) {
         printf("book: %s\n", o.epub.c_str());
-        return timeFirstPage(o, css);
+        return o.first_open ? timeFirstOpen(o, css) : timeFirstPage(o, css);
     }
     printf("book: %s\n", o.epub.c_str());
-    printf("page %dx%d margin %d, font %d -> %d, order %s%s%s%s\n", o.width, o.height, o.margin,
-           o.from_font, o.to_font, o.order.c_str(), o.no_chapter_breaks ? ", no chapter breaks" : "",
+    printf("page %dx%d margin %d, font %d -> %d%s, order %s%s%s%s\n", o.width, o.height, o.margin,
+           o.from_font, o.to_font, o.first_open ? " (first open)" : "", o.order.c_str(), o.no_chapter_breaks ? ", no chapter breaks" : "",
            o.footnotes ? ", in-page footnotes on" : ", in-page footnotes off",
            o.legacy ? ", legacy rendering" : "");
 
@@ -613,25 +767,48 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "cannot load %s\n", o.epub.c_str());
             return 2;
         }
-        view.checkRender();
-        view.swapToCache();
         ldomDocument * doc = view.getDocument();
-        if (!doc->hasCacheFile()) {
-            fprintf(stderr, "no cache file was created: partial rerendering is not possible\n");
-            return 2;
+        if (o.first_open) {
+            // Enable partial rerendering before the first rendering
+            if (!doc->enablePartialRerendering(true)) {
+                fprintf(stderr, "partial rerendering could not be enabled before the first rendering\n");
+                return 2;
+            }
+            view.checkRender();
+            if (!doc->isPartialFirstRender()) {
+                fprintf(stderr, "the first rendering was not a partial one\n");
+                return 2;
+            }
+            int frag_count = (int)docFragments(view).size();
+            printf("fragments: %d, estimated pages at first open: %d\n", frag_count, view.getPageCount(true));
+            if (o.to_font != o.from_font) {
+                // Draw the first page, then change the font size
+                buf.Clear(0xFFFFFF);
+                view.Draw(buf, false);
+                view.setFontSize(o.to_font);
+                view.checkRender();
+            }
         }
-        if (!doc->enablePartialRerendering(true)) {
-            fprintf(stderr, "partial rerendering could not be enabled for this document\n");
-            return 2;
-        }
-        int frag_count = (int)docFragments(view).size();
-        printf("fragments: %d, pages at font %d: %d\n", frag_count, o.from_font, view.getPageCount(true));
+        else {
+            view.checkRender();
+            view.swapToCache();
+            if (!doc->hasCacheFile()) {
+                fprintf(stderr, "no cache file was created: partial rerendering is not possible\n");
+                return 2;
+            }
+            if (!doc->enablePartialRerendering(true)) {
+                fprintf(stderr, "partial rerendering could not be enabled for this document\n");
+                return 2;
+            }
+            int frag_count = (int)docFragments(view).size();
+            printf("fragments: %d, pages at font %d: %d\n", frag_count, o.from_font, view.getPageCount(true));
 
-        view.setFontSize(o.to_font);
-        view.checkRender();
-        if (!doc->isRerenderingDelayed()) {
-            fprintf(stderr, "font change did not result in a delayed (partial) rerendering\n");
-            return 2;
+            view.setFontSize(o.to_font);
+            view.checkRender();
+            if (!doc->isRerenderingDelayed()) {
+                fprintf(stderr, "font change did not result in a delayed (partial) rerendering\n");
+                return 2;
+            }
         }
         std::vector<DrawRec> draws;
         int sweeps = visitAll(view, buf, o, draws);
@@ -683,6 +860,17 @@ int main(int argc, char ** argv) {
     int diffs = comparePages("partial", partial, "full", full, o, !o.dump_dir.empty());
     printf("  => %d differing page(s)\n\n", diffs);
     if (diffs || first_draw_diffs) status = 1;
+
+    if (o.first_open && o.to_font == o.from_font) {
+        printf("cache check (close after a partial first open, reopen):\n");
+        int d = firstOpenCacheCheck(o, css, buf, full);
+        if (d < 0) {
+            fprintf(stderr, "cache check failed\n");
+            return 2;
+        }
+        printf("\n");
+        if (d) status = 1;
+    }
 
     if (o.fresh_reference) {
         ldomDocCache::clear();

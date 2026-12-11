@@ -47,6 +47,12 @@ SCENARIOS=(
     "basic --legacy"
     "short-chapters --no-chapter-breaks"
     "basic --no-chapter-breaks"
+    "basic --first-open"
+    "margins --first-open"
+    "footnotes-same --first-open --order reverse"
+    "footnotes-separate --first-open"
+    "fn-multiref-separate --first-open --order shuffle"
+    "footnotes-separate --first-open --to-font 28"
 )
 
 failed=0

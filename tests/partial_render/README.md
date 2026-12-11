@@ -66,6 +66,22 @@ on their own (the notes file not yet rerendered) against their final state.
 `--help` lists the other options (page size, margins, font sizes, visit order, `--no-chapter-breaks`,
 `--no-footnotes`).
 
+## First open
+
+With `--first-open`, partial rerendering is enabled before the book's first
+rendering: crengine then only lays out placeholders (an estimated height and
+pages for each DocFragment), and renders each DocFragment when it is drawn.
+The pages are compared with a full rendering as above. A cache check follows:
+the book is closed after a partial first open (saving the cache file), then
+reopened from the cache with partial rerendering enabled (expected: a partial
+first rendering again) and without (expected: a full rendering), and compared
+with the full rendering. With `--to-font`, the first page is drawn, then the
+font size is changed.
+
+With `--time-first-page`, `--first-open` times opening the book with no cache:
+parsing, the first rendering (placeholders only, or full) and going to and
+drawing a chapter's first page.
+
 ## Timing
 
 `--time-first-page` times, for some chapters (`--chapters 0,10,20`, default
