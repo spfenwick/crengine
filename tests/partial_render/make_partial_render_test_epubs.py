@@ -29,6 +29,12 @@ chapter as their links) and "-separate" (notes in a separate notes file):
   fn-nohint-separate.epub  like fn-*-separate but without the in-page hint in
                            the book CSS (use with the harness --extra-css)
 
+For timing, larger books (40 chapters of about 20 pages each):
+
+  large-plain.epub         no footnotes
+  large-same.epub          footnotes in each chapter
+  large-separate.epub      footnotes in a separate notes file
+
 All content is generated from a fixed seed, so output is reproducible.
 
 Usage: make_partial_render_test_epubs.py OUTPUT_DIR
@@ -385,6 +391,23 @@ def make_fn_simple_separate(out, name, seed, css=BASE_CSS, nonlinear=False):
                css=css, nonlinear=("notes.xhtml",) if nonlinear else ())
 
 
+def make_large(out, name, seed, notes):
+    """A book of realistic size for timing: 40 chapters of about 20 pages each.
+    notes: None (no footnotes), "same" or "separate"."""
+    b = FootnoteBook(seed, separate=(notes == "separate"))
+    t = b.t
+    chapters = []
+    for i in range(40):
+        parts = [f"<h1>Chapter {i + 1}</h1>"]
+        for j in range(t.rng.randint(30, 50)):
+            text = t.paragraph(4, 10)
+            if notes and t.rng.random() < 0.3:
+                text += " " + b.link(b.new_note())
+            parts.append(f"<p>{text}</p>")
+        chapters.append(b.end_chapter(parts, i))
+    write_epub(os.path.join(out, name + ".epub"), name, b.chapters_with_notes_file(chapters))
+
+
 def main():
     if len(sys.argv) != 2:
         print(__doc__)
@@ -404,6 +427,10 @@ def main():
     make_fn_simple_separate(out, "fn-nonlinear", 14, nonlinear=True)
     make_fn_simple_separate(out, "fn-nohint-separate", 15,
                             css=BASE_CSS.replace("-cr-hint: footnote-inpage; ", ""))
+    # Larger books, for timing (compare_partial_render --time-first-page)
+    make_large(out, "large-plain", 20, None)
+    make_large(out, "large-same", 21, "same")
+    make_large(out, "large-separate", 22, "separate")
     for f in sorted(os.listdir(out)):
         if f.endswith(".epub"):
             print(os.path.join(out, f), os.path.getsize(os.path.join(out, f)))

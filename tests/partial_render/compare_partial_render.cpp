@@ -26,6 +26,8 @@
 #include "lvtinydom.h"
 #include "fb2def.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -56,6 +58,9 @@ struct Options {
     bool verbose = false;
     bool list_pages = false;
     bool legacy = false;
+    bool time_first_page = false;
+    std::string chapters;   // for --time-first-page: comma-separated fragment indexes
+    int repeat = 3;
     std::vector<std::string> extra_css; // stylesheets appended to the main one
 };
 
@@ -99,6 +104,11 @@ static void usage() {
         "  --max-report N        list at most N differing pages (default 20)\n"
         "  --extra-css FILE      append a stylesheet to the main one (repeatable)\n"
         "  --legacy              use legacy (non enhanced) block rendering\n"
+        "  --time-first-page     instead of comparing, time the first page drawn after the\n"
+        "                        font change, with partial and with full rerendering\n"
+        "  --chapters LIST       with --time-first-page: fragment indexes (eg. 0,10,20), default\n"
+        "                        first, middle and last\n"
+        "  --repeat N            with --time-first-page: repetitions, fastest kept (default 3)\n"
         "  --list-pages          print the page lists of each rendering\n"
         "  -v                    verbose\n");
 }
@@ -132,6 +142,9 @@ static bool parseArgs(int argc, char ** argv, Options & o) {
         else if (a == "-v") o.verbose = true;
         else if (a == "--list-pages") o.list_pages = true;
         else if (a == "--legacy") o.legacy = true;
+        else if (a == "--time-first-page") o.time_first_page = true;
+        else if (a == "--chapters") o.chapters = next("--chapters");
+        else if (a == "--repeat") o.repeat = atoi(next("--repeat"));
         else if (a == "--extra-css") o.extra_css.push_back(next("--extra-css"));
         else if (!a.empty() && a[0] == '-') { fprintf(stderr, "unknown option %s\n", a.c_str()); return false; }
         else o.epub = a;
@@ -424,6 +437,118 @@ static int comparePages(const char * name_a, const std::vector<PageRec> & A,
     return diff_pages;
 }
 
+static double msSince(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+struct Timing {
+    double change_ms = 1e30;    // font change (checkRender)
+    double first_ms = 1e30;     // first draw of the chapter page
+    int rerenderings = 0;       // partial rerenderings done by that first draw
+    double next_ms = 1e30;      // then, first draw of the next chapter
+};
+
+// Load the book and render it at the initial font size. Returns false on error.
+static bool loadView(LVDocView & view, const Options & o, const std::string & css) {
+    ldomDocCache::clear();
+    setupView(view, o, css, o.from_font);
+    if (!view.LoadDocument(o.epub.c_str()))
+        return false;
+    view.checkRender();
+    view.swapToCache();
+    return true;
+}
+
+static int timeFirstPage(const Options & o, const std::string & css) {
+    LVColorDrawBuf buf(o.width, o.height, 32);
+    std::vector<int> chapters;
+    int nb_frags;
+    {
+        LVDocView view(32);
+        if (!loadView(view, o, css)) {
+            fprintf(stderr, "cannot load %s\n", o.epub.c_str());
+            return 2;
+        }
+        nb_frags = (int)docFragments(view).size();
+        printf("fragments: %d, pages at font %d: %d\n", nb_frags, o.from_font, view.getPageCount(true));
+    }
+    if (o.chapters.empty()) {
+        chapters = {0, nb_frags / 2, nb_frags - 1};
+    } else {
+        for (const char * p = o.chapters.c_str(); *p; ) {
+            chapters.push_back(atoi(p));
+            p = strchr(p, ',');
+            if (!p) break;
+            p++;
+        }
+    }
+    printf("time to first page after font %d -> %d (fastest of %d):\n", o.from_font, o.to_font, o.repeat);
+    printf("  %-9s %12s %14s %12s %14s %16s %14s\n", "fragment", "partial:", "first page ms", "rerenders",
+           "next chap. ms", "full: render ms", "+ draw ms");
+    for (int k : chapters) {
+        if (k < 0 || k >= nb_frags) continue;
+        Timing partial, full;
+        double full_render_ms = 1e30;
+        for (int r = 0; r < o.repeat; r++) {
+            // Partial rerendering
+            {
+                LVDocView view(32);
+                if (!loadView(view, o, css)) return 2;
+                ldomDocument * doc = view.getDocument();
+                if (!doc->enablePartialRerendering(true)) {
+                    fprintf(stderr, "partial rerendering could not be enabled\n");
+                    return 2;
+                }
+                ldomXPointer xp(docFragments(view)[k], 0);
+                auto t0 = std::chrono::steady_clock::now();
+                view.setFontSize(o.to_font);
+                view.checkRender();
+                partial.change_ms = std::min(partial.change_ms, msSince(t0));
+                lUInt32 before = doc->getPartialRerenderingsCount();
+                t0 = std::chrono::steady_clock::now();
+                view.goToBookmark(xp);
+                buf.Clear(0xFFFFFF);
+                view.Draw(buf, false);
+                partial.first_ms = std::min(partial.first_ms, msSince(t0));
+                partial.rerenderings = doc->getPartialRerenderingsCount() - before;
+                // Then moving on to the next chapter
+                if (k + 1 < nb_frags) {
+                    ldomXPointer next_xp(docFragments(view)[k + 1], 0);
+                    t0 = std::chrono::steady_clock::now();
+                    view.goToBookmark(next_xp);
+                    buf.Clear(0xFFFFFF);
+                    view.Draw(buf, false);
+                    partial.next_ms = std::min(partial.next_ms, msSince(t0));
+                }
+            }
+            // Full rerendering
+            {
+                LVDocView view(32);
+                if (!loadView(view, o, css)) return 2;
+                ldomXPointer xp(docFragments(view)[k], 0);
+                auto t0 = std::chrono::steady_clock::now();
+                view.setFontSize(o.to_font);
+                view.checkRender();
+                full_render_ms = std::min(full_render_ms, msSince(t0));
+                t0 = std::chrono::steady_clock::now();
+                view.goToBookmark(xp);
+                buf.Clear(0xFFFFFF);
+                view.Draw(buf, false);
+                full.first_ms = std::min(full.first_ms, msSince(t0));
+            }
+        }
+        char next[32] = "-";
+        if (partial.next_ms < 1e29)
+            snprintf(next, sizeof(next), "%.1f", partial.next_ms);
+        printf("  %-9d %12.1f %14.1f %12d %14s %16.1f %14.1f\n", k, partial.change_ms, partial.first_ms,
+               partial.rerenderings, next, full_render_ms, full.first_ms);
+    }
+    printf("(partial: time of the font change itself, of drawing the first page, which does the\n"
+           " partial rerenderings, then of drawing the first page of the next chapter;\n"
+           " full: time of the full rerendering, then of drawing the page)\n");
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     Options o;
     if (!parseArgs(argc, argv, o)) {
@@ -467,6 +592,10 @@ int main(int argc, char ** argv) {
         removeDirContents(o.dump_dir);
     }
 
+    if (o.time_first_page) {
+        printf("book: %s\n", o.epub.c_str());
+        return timeFirstPage(o, css);
+    }
     printf("book: %s\n", o.epub.c_str());
     printf("page %dx%d margin %d, font %d -> %d, order %s%s%s%s\n", o.width, o.height, o.margin,
            o.from_font, o.to_font, o.order.c_str(), o.no_chapter_breaks ? ", no chapter breaks" : "",
