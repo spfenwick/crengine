@@ -52,8 +52,16 @@ build/compare_partial_render --css cr3gui/data/html5.css \
     --face "Liberation Serif" --dump-dir /tmp/diffs /tmp/epubs/basic.epub
 ```
 
-`--list-pages` prints every page of both renderings. `--help` lists the other
-options (page size, margins, font sizes, visit order, `--no-chapter-breaks`,
+`--list-pages` prints every page of both renderings (with each footnote's
+position and height). `--legacy` uses legacy block rendering, `--extra-css`
+appends a stylesheet.
+
+Besides comparing the final pages, the tool checks that each page drawn while
+visiting the chapters looked the same as in its final state ("first-draw"
+differences), which would show a page drawn with stale content before being
+corrected.
+
+`--help` lists the other options (page size, margins, font sizes, visit order, `--no-chapter-breaks`,
 `--no-footnotes`).
 
 ## Test books
@@ -65,6 +73,15 @@ options (page size, margins, font sizes, visit order, `--no-chapter-breaks`,
 | `short-chapters.epub` | 40 chapters shorter than a page (use with `--no-chapter-breaks`) |
 | `footnotes-same.epub` | in-page footnotes in the same chapter as their links |
 | `footnotes-separate.epub` | in-page footnotes in a separate notes file |
+| `fn-contexts-{same,separate}.epub` | footnote links in table cells, list items, blockquotes and floats |
+| `fn-multiref-{same,separate}.epub` | the same footnote linked several times, on different pages |
+| `fn-long-{same,separate}.epub` | footnotes long enough to be split across pages |
+| `fn-before-same.epub` | footnotes placed before their links in the chapter |
+| `fn-nonlinear.epub` | notes file marked `linear="no"` (non-linear flow) |
+| `fn-nohint-separate.epub` | footnotes without the in-page hint in the book CSS: use with `--extra-css tests/partial_render/footnotes-by-epub-type.css` |
+
+`-same` books keep each chapter's notes in that chapter, `-separate` books put
+all notes in a separate `notes.xhtml`.
 
 The EPUBs include 40 KB of stored padding: crengine creates a cache file, which
 partial rerendering requires, only for files of at least 30 KB.

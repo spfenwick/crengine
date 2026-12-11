@@ -15,6 +15,20 @@ Each EPUB is built to exercise one aspect of partial rerendering:
                            each chapter, to test margin collapsing between
                            DocFragments
 
+Footnote edge cases, each made in two variants, "-same" (notes in the same
+chapter as their links) and "-separate" (notes in a separate notes file):
+
+  fn-contexts-*.epub       links inside table cells, list items, blockquotes
+                           and floats
+  fn-multiref-*.epub       the same note linked several times, on different
+                           pages
+  fn-long-*.epub           notes long enough to be split across pages
+  fn-before-same.epub      notes placed at the start of the chapter, before
+                           their links (same chapter only)
+  fn-nonlinear.epub        separate notes file marked linear="no" in the spine
+  fn-nohint-separate.epub  like fn-*-separate but without the in-page hint in
+                           the book CSS (use with the harness --extra-css)
+
 All content is generated from a fixed seed, so output is reproducible.
 
 Usage: make_partial_render_test_epubs.py OUTPUT_DIR
@@ -87,8 +101,8 @@ def xhtml(title, body):
 """
 
 
-def write_epub(path, title, chapters, css=BASE_CSS):
-    """chapters: list of (filename, xhtml_string)."""
+def write_epub(path, title, chapters, css=BASE_CSS, nonlinear=()):
+    """chapters: list of (filename, xhtml_string); nonlinear: filenames with linear="no"."""
     manifest = [
         '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
         '<item id="style" href="style.css" media-type="text/css"/>',
@@ -101,7 +115,8 @@ def write_epub(path, title, chapters, css=BASE_CSS):
     for i, (fname, _) in enumerate(chapters):
         cid = f"c{i:03d}"
         manifest.append(f'<item id="{cid}" href="{fname}" media-type="application/xhtml+xml"/>')
-        spine.append(f'<itemref idref="{cid}"/>')
+        linear = ' linear="no"' if fname in nonlinear else ""
+        spine.append(f'<itemref idref="{cid}"{linear}/>')
         nav.append(f'<navPoint id="n{i}" playOrder="{i + 1}"><navLabel><text>{fname}</text>'
                    f'</navLabel><content src="{fname}"/></navPoint>')
     opf = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -228,6 +243,148 @@ def make_margins(out):
     write_epub(os.path.join(out, "margins.epub"), "margins", chapters)
 
 
+class FootnoteBook:
+    """Builds chapters with links to notes, placed in the same chapter or in a
+    separate notes.xhtml."""
+
+    def __init__(self, seed, separate, notes_first=False):
+        self.t = Text(seed)
+        self.separate = separate
+        self.notes_first = notes_first
+        self.no = 0
+        self.notes = []          # separate notes
+        self.chapter_notes = []  # notes of the chapter being built
+
+    def new_note(self, body_paragraphs=None):
+        t = self.t
+        self.no += 1
+        nid = f"note{self.no}"
+        n = body_paragraphs or t.rng.choice([1, 1, 2, 4])
+        paras = [f'<p class="first">{self.no}. {t.paragraph(1, 3)}</p>']
+        paras += [f"<p>{t.paragraph()}</p>" for _ in range(n - 1)]
+        note = f'<aside class="footnote" epub:type="footnote" id="{nid}">{"".join(paras)}</aside>'
+        (self.notes if self.separate else self.chapter_notes).append(note)
+        return nid
+
+    def link(self, nid, label=None):
+        target = f"notes.xhtml#{nid}" if self.separate else f"#{nid}"
+        return (f'<a class="noteref" epub:type="noteref" href="{target}">'
+                f'{label or nid[4:]}</a>')
+
+    def end_chapter(self, parts, i):
+        if self.notes_first:
+            parts = parts[:1] + self.chapter_notes + parts[1:]
+        else:
+            parts = parts + self.chapter_notes
+        self.chapter_notes = []
+        return (f"ch{i + 1:02d}.xhtml", xhtml(f"Chapter {i + 1}", "\n".join(parts)))
+
+    def chapters_with_notes_file(self, chapters):
+        if self.separate:
+            chapters.append(("notes.xhtml", xhtml("Notes", "<h1>Notes</h1>\n" + "\n".join(self.notes))))
+        return chapters
+
+
+FLOAT_CSS = BASE_CSS + """
+.sidebar { float: right; width: 40%; margin: 0.5em 0 0.5em 1em; border: 1px solid black; padding: 0.3em; }
+"""
+
+
+def make_fn_contexts(out, separate):
+    b = FootnoteBook(10, separate)
+    t = b.t
+    chapters = []
+    for i in range(6):
+        parts = [f"<h1>Chapter {i + 1}</h1>"]
+        for j in range(t.rng.randint(10, 20)):
+            parts.append(f"<p>{t.paragraph()}</p>")
+            kind = j % 5
+            if kind == 0:
+                rows = "".join(
+                    "<tr>" + "".join(f"<td>{t.sentence(2, 6)} {b.link(b.new_note())}</td>"
+                                     for _ in range(2)) + "</tr>"
+                    for _ in range(t.rng.randint(1, 3)))
+                parts.append(f"<table>{rows}</table>")
+            elif kind == 1:
+                items = "".join(f"<li>{t.sentence(3, 10)} {b.link(b.new_note())}</li>"
+                                for _ in range(t.rng.randint(2, 4)))
+                parts.append(f"<ul>{items}</ul>")
+            elif kind == 2:
+                parts.append(f"<blockquote><p>{t.paragraph(1, 3)} {b.link(b.new_note())}</p></blockquote>")
+            elif kind == 3:
+                parts.append(f'<div class="sidebar"><p class="first">{t.paragraph(1, 2)} '
+                             f'{b.link(b.new_note())}</p></div>')
+        chapters.append(b.end_chapter(parts, i))
+    name = f"fn-contexts-{'separate' if separate else 'same'}"
+    write_epub(os.path.join(out, name + ".epub"), name, b.chapters_with_notes_file(chapters), css=FLOAT_CSS)
+
+
+def make_fn_multiref(out, separate):
+    b = FootnoteBook(11, separate)
+    t = b.t
+    chapters = []
+    for i in range(6):
+        parts = [f"<h1>Chapter {i + 1}</h1>"]
+        shared = [b.new_note() for _ in range(3)]
+        for j in range(t.rng.randint(20, 35)):
+            text = t.paragraph()
+            if t.rng.random() < 0.5:
+                # Mostly links to the chapter's shared notes, on different pages.
+                nid = t.rng.choice(shared) if t.rng.random() < 0.7 else b.new_note()
+                text += " " + b.link(nid)
+            parts.append(f"<p>{text}</p>")
+        chapters.append(b.end_chapter(parts, i))
+    name = f"fn-multiref-{'separate' if separate else 'same'}"
+    write_epub(os.path.join(out, name + ".epub"), name, b.chapters_with_notes_file(chapters))
+
+
+def make_fn_long(out, separate):
+    b = FootnoteBook(12, separate)
+    t = b.t
+    chapters = []
+    for i in range(5):
+        parts = [f"<h1>Chapter {i + 1}</h1>"]
+        for j in range(t.rng.randint(15, 25)):
+            text = t.paragraph()
+            if t.rng.random() < 0.25:
+                text += " " + b.link(b.new_note(t.rng.randint(3, 12)))
+            parts.append(f"<p>{text}</p>")
+        chapters.append(b.end_chapter(parts, i))
+    name = f"fn-long-{'separate' if separate else 'same'}"
+    write_epub(os.path.join(out, name + ".epub"), name, b.chapters_with_notes_file(chapters))
+
+
+def make_fn_before(out):
+    b = FootnoteBook(13, separate=False, notes_first=True)
+    t = b.t
+    chapters = []
+    for i in range(6):
+        parts = [f"<h1>Chapter {i + 1}</h1>"]
+        for j in range(t.rng.randint(15, 30)):
+            text = t.paragraph()
+            if t.rng.random() < 0.4:
+                text += " " + b.link(b.new_note())
+            parts.append(f"<p>{text}</p>")
+        chapters.append(b.end_chapter(parts, i))
+    write_epub(os.path.join(out, "fn-before-same.epub"), "fn-before-same", chapters)
+
+
+def make_fn_simple_separate(out, name, seed, css=BASE_CSS, nonlinear=False):
+    b = FootnoteBook(seed, separate=True)
+    t = b.t
+    chapters = []
+    for i in range(6):
+        parts = [f"<h1>Chapter {i + 1}</h1>"]
+        for j in range(t.rng.randint(15, 30)):
+            text = t.paragraph()
+            if t.rng.random() < 0.4:
+                text += " " + b.link(b.new_note())
+            parts.append(f"<p>{text}</p>")
+        chapters.append(b.end_chapter(parts, i))
+    write_epub(os.path.join(out, name + ".epub"), name, b.chapters_with_notes_file(chapters),
+               css=css, nonlinear=("notes.xhtml",) if nonlinear else ())
+
+
 def main():
     if len(sys.argv) != 2:
         print(__doc__)
@@ -239,6 +396,14 @@ def main():
     make_footnotes(out, separate=False)
     make_short_chapters(out)
     make_margins(out)
+    for separate in (False, True):
+        make_fn_contexts(out, separate)
+        make_fn_multiref(out, separate)
+        make_fn_long(out, separate)
+    make_fn_before(out)
+    make_fn_simple_separate(out, "fn-nonlinear", 14, nonlinear=True)
+    make_fn_simple_separate(out, "fn-nohint-separate", 15,
+                            css=BASE_CSS.replace("-cr-hint: footnote-inpage; ", ""))
     for f in sorted(os.listdir(out)):
         if f.endswith(".epub"):
             print(os.path.join(out, f), os.path.getsize(os.path.join(out, f)))
