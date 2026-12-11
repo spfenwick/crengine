@@ -19631,6 +19631,16 @@ ContinuousOperationResult ldomDocument::updateMap(CRTimerUtil & maxTime, LVDocVi
         CRLog::info("No change, cache file update not needed");
         return CR_DONE;
     }
+
+    if ( _partial_first_render ) {
+        // The DOM was saved just after the partial first rendering (see LVDocView::Render()),
+        // and the rendering is not worth saving (and can't be loaded). Don't update the cache
+        // file: a full rendering may have been done in a forked process and saved to it, that
+        // we would overwrite. (If we have written to it in the meantime, it is marked dirty,
+        // and will be ignored at next loading.)
+        CRLog::info("Partial first rendering, cache file not updated");
+        return CR_DONE;
+    }
     CRLog::info("Updating cache file");
 
     ContinuousOperationResult res = saveChanges(maxTime, progressCallback); // NOLINT: Call to virtual function during destruction
