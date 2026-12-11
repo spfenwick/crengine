@@ -53,6 +53,10 @@ SCENARIOS=(
     "footnotes-separate --first-open"
     "fn-multiref-separate --first-open --order shuffle"
     "footnotes-separate --first-open --to-font 28"
+    "fn-before-same --from-font 18 --to-font 22"
+    "fn-long-separate --from-font 28 --to-font 18"
+    "fn-contexts-separate --from-font 20 --to-font 34 --page 480x640"
+    "large-separate --from-font 30 --to-font 24"
 )
 
 failed=0

@@ -439,6 +439,15 @@ class LVRendPageContext
     // Lines added with addExternalFootNoteLine() (owned here, as they are not in 'lines')
     LVPtrVector<LVRendLineInfo> external_footnote_lines;
 
+    // For partial rerendering: footnotes left over at the end of the previous
+    // DocFragment, to put first on our first page
+    LVArray<LVPageFootNoteInfo> carried_footnotes;
+    // For partial rerendering: when set, footnotes still pending at the end are not
+    // put on a last footnotes-only page, but kept in leftover_footnotes (to be
+    // carried to the next DocFragment's first page)
+    bool keep_leftover_footnotes;
+    LVArray<LVPageFootNoteInfo> leftover_footnotes;
+
     // Note: a footnote indexed in 'footNotes' may have pointers to it stored in other
     // footnotes' actual_footnote. 'footNotes' is usually the only thing holding a
     // reference to a LVFootNote. If we replace with footNotes.set() an existing
@@ -589,6 +598,15 @@ public:
     /// ('starty' and 'endy' being relative to this node's top). Unlike AddLine(),
     /// the line is not added to the content flow to be split into pages.
     void addExternalFootNoteLine( lString32 id, int starty, int endy, int flags, lUInt32 node_index );
+
+    /// For partial rerendering: footnotes to put first on the first page (left
+    /// over at the end of the previous DocFragment)
+    void setCarriedFootNotes( const LVArray<LVPageFootNoteInfo> & notes ) { carried_footnotes = notes; }
+    /// For partial rerendering: keep footnotes still pending at the end (instead of
+    /// adding a footnotes-only page), to be fetched with getLeftoverFootNotes() after
+    /// Finalize()
+    void setKeepLeftoverFootNotes( bool keep ) { keep_leftover_footnotes = keep; }
+    const LVArray<LVPageFootNoteInfo> & getLeftoverFootNotes() { return leftover_footnotes; }
 
     /// For partial rerendering: access to the footnotes met
     LVHashTable<lString32, LVFootNoteRef> & getFootNotes() { return footNotes; }
