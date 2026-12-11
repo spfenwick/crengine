@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Generate test EPUBs for compare_partial_render.
+
+Each EPUB is built to exercise one aspect of partial rerendering:
+
+  basic.epub               chapters of varied length and block content
+  footnotes-separate.epub  in-page footnotes whose bodies live in a separate
+                           notes file (a different DocFragment)
+  footnotes-same.epub      in-page footnotes whose bodies live in the same
+                           chapter as their links (control for the above)
+  short-chapters.epub      many chapters shorter than a page, to test
+                           fragment boundaries when chapters don't start on
+                           a new page (run the harness with --no-chapter-breaks)
+  margins.epub             large top/bottom margins on the first/last block of
+                           each chapter, to test margin collapsing between
+                           DocFragments
+
+All content is generated from a fixed seed, so output is reproducible.
+
+Usage: make_partial_render_test_epubs.py OUTPUT_DIR
+"""
+
+import os
+import random
+import sys
+import zipfile
+
+WORDS = (
+    "the of and a to in is was that for on with as by at from his her they "
+    "which be this have had not are but one all were when there an their what "
+    "so out if about who them would been more into time only could new some "
+    "river mountain lantern harbour whisper garden window evening shadow "
+    "kingdom ordinary remarkable circumstances notwithstanding extraordinarily "
+    "incomprehensible responsibilities characteristically internationalisation "
+    "conversation archipelago meanwhile otherwise underneath somewhere"
+).split()
+
+CONTAINER_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:schemas:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+"""
+
+BASE_CSS = """
+body { margin: 0; }
+h1 { margin-top: 1.5em; margin-bottom: 1em; text-align: center; }
+h2 { margin-top: 1.2em; margin-bottom: 0.6em; }
+p { margin: 0; text-indent: 1.5em; text-align: justify; }
+p.first { text-indent: 0; }
+blockquote { margin: 1em 2em; font-style: italic; }
+ul, ol { margin: 0.8em 0; }
+table { border-collapse: collapse; margin: 1em auto; }
+td, th { border: 1px solid black; padding: 0.2em 0.5em; }
+pre { margin: 1em 0; font-size: 80%; }
+a.noteref { vertical-align: super; font-size: 70%; }
+.footnote { -cr-hint: footnote-inpage; font-size: 80%; }
+.big-top { margin-top: 6em; }
+.big-bottom { margin-bottom: 5em; }
+"""
+
+
+class Text:
+    def __init__(self, seed):
+        self.rng = random.Random(seed)
+
+    def sentence(self, min_words=6, max_words=22):
+        n = self.rng.randint(min_words, max_words)
+        words = [self.rng.choice(WORDS) for _ in range(n)]
+        words[0] = words[0].capitalize()
+        return " ".join(words) + self.rng.choice([".", ".", ".", "?", "!"])
+
+    def paragraph(self, min_s=2, max_s=8):
+        return " ".join(self.sentence() for _ in range(self.rng.randint(min_s, max_s)))
+
+
+def xhtml(title, body):
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title>{title}</title><link rel="stylesheet" type="text/css" href="style.css"/></head>
+<body>
+{body}
+</body>
+</html>
+"""
+
+
+def write_epub(path, title, chapters, css=BASE_CSS):
+    """chapters: list of (filename, xhtml_string)."""
+    manifest = [
+        '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
+        '<item id="style" href="style.css" media-type="text/css"/>',
+        # Stored, incompressible padding: crengine only creates a cache file
+        # (required for partial rerendering) for files of at least 30 KB.
+        '<item id="padding" href="padding.bin" media-type="application/octet-stream"/>',
+    ]
+    spine = []
+    nav = []
+    for i, (fname, _) in enumerate(chapters):
+        cid = f"c{i:03d}"
+        manifest.append(f'<item id="{cid}" href="{fname}" media-type="application/xhtml+xml"/>')
+        spine.append(f'<itemref idref="{cid}"/>')
+        nav.append(f'<navPoint id="n{i}" playOrder="{i + 1}"><navLabel><text>{fname}</text>'
+                   f'</navLabel><content src="{fname}"/></navPoint>')
+    opf = f"""<?xml version="1.0" encoding="UTF-8"?>
+<package version="2.0" xmlns="http://www.idpf.org/2007/opf" unique-identifier="bookid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>{title}</dc:title>
+    <dc:creator>crengine test suite</dc:creator>
+    <dc:identifier id="bookid">urn:uuid:partial-render-{title}</dc:identifier>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    {chr(10).join('    ' + m for m in manifest).strip()}
+  </manifest>
+  <spine toc="ncx">
+    {chr(10).join('    ' + s for s in spine).strip()}
+  </spine>
+</package>
+"""
+    ncx = f"""<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="urn:uuid:partial-render-{title}"/></head>
+  <docTitle><text>{title}</text></docTitle>
+  <navMap>
+    {chr(10).join('    ' + n for n in nav).strip()}
+  </navMap>
+</ncx>
+"""
+    padding = random.Random(title).randbytes(40 * 1024)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip", zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", CONTAINER_XML, zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/content.opf", opf, zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/toc.ncx", ncx, zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/style.css", css, zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/padding.bin", padding, zipfile.ZIP_STORED)
+        for fname, content in chapters:
+            z.writestr("OEBPS/" + fname, content, zipfile.ZIP_DEFLATED)
+
+
+def make_basic(out):
+    t = Text(1)
+    chapters = []
+    # Chapter lengths in paragraphs: a mix of very short and long chapters.
+    lengths = [3, 25, 8, 60, 1, 15, 40, 5, 30, 12]
+    for i, n in enumerate(lengths):
+        parts = [f"<h1>Chapter {i + 1}</h1>"]
+        for j in range(n):
+            cls = ' class="first"' if j == 0 else ""
+            parts.append(f"<p{cls}>{t.paragraph()}</p>")
+            r = t.rng.random()
+            if r < 0.08:
+                parts.append(f"<h2>Section {i + 1}.{j}</h2>")
+            elif r < 0.14:
+                parts.append(f"<blockquote><p>{t.paragraph(1, 3)}</p></blockquote>")
+            elif r < 0.18:
+                items = "".join(f"<li>{t.sentence(3, 10)}</li>" for _ in range(t.rng.randint(2, 6)))
+                parts.append(f"<ul>{items}</ul>")
+            elif r < 0.21:
+                rows = "".join(
+                    "<tr>" + "".join(f"<td>{t.sentence(1, 4)}</td>" for _ in range(3)) + "</tr>"
+                    for _ in range(t.rng.randint(2, 8)))
+                parts.append(f"<table>{rows}</table>")
+            elif r < 0.23:
+                parts.append("<pre>" + "\n".join(t.sentence(2, 6) for _ in range(4)) + "</pre>")
+        chapters.append((f"ch{i + 1:02d}.xhtml", xhtml(f"Chapter {i + 1}", "\n".join(parts))))
+    write_epub(os.path.join(out, "basic.epub"), "basic", chapters)
+
+
+def make_footnotes(out, separate):
+    t = Text(2)
+    chapters = []
+    notes = []
+    note_no = 0
+    for i in range(8):
+        parts = [f"<h1>Chapter {i + 1}</h1>"]
+        chapter_notes = []
+        for j in range(t.rng.randint(15, 35)):
+            text = t.paragraph()
+            if t.rng.random() < 0.45:
+                note_no += 1
+                nid = f"note{note_no}"
+                target = f"notes.xhtml#{nid}" if separate else f"#{nid}"
+                text += (f' <a class="noteref" epub:type="noteref" id="ref{note_no}" '
+                         f'href="{target}">{note_no}</a>')
+                # Notes of very different lengths, so their height matters.
+                body = t.paragraph(1, t.rng.choice([1, 1, 2, 4]))
+                note = (f'<aside class="footnote" epub:type="footnote" id="{nid}">'
+                        f'<p class="first">{note_no}. {body}</p></aside>')
+                (notes if separate else chapter_notes).append(note)
+            cls = ' class="first"' if j == 0 else ""
+            parts.append(f"<p{cls}>{text}</p>")
+        parts.extend(chapter_notes)
+        chapters.append((f"ch{i + 1:02d}.xhtml", xhtml(f"Chapter {i + 1}", "\n".join(parts))))
+    if separate:
+        chapters.append(("notes.xhtml", xhtml("Notes", "<h1>Notes</h1>\n" + "\n".join(notes))))
+    name = "footnotes-separate.epub" if separate else "footnotes-same.epub"
+    write_epub(os.path.join(out, name), name[:-5], chapters)
+
+
+def make_short_chapters(out):
+    t = Text(3)
+    chapters = []
+    for i in range(40):
+        parts = [f"<h2>Part {i + 1}</h2>"]
+        for j in range(t.rng.randint(1, 4)):
+            cls = ' class="first"' if j == 0 else ""
+            parts.append(f"<p{cls}>{t.paragraph(1, 4)}</p>")
+        chapters.append((f"part{i + 1:02d}.xhtml", xhtml(f"Part {i + 1}", "\n".join(parts))))
+    write_epub(os.path.join(out, "short-chapters.epub"), "short-chapters", chapters)
+
+
+def make_margins(out):
+    t = Text(4)
+    chapters = []
+    for i in range(10):
+        parts = [f'<h1 class="big-top">Chapter {i + 1}</h1>']
+        n = t.rng.randint(2, 20)
+        for j in range(n):
+            cls = "first" if j == 0 else ""
+            if j == n - 1:
+                cls += " big-bottom"
+            parts.append(f'<p class="{cls.strip()}">{t.paragraph()}</p>')
+        chapters.append((f"ch{i + 1:02d}.xhtml", xhtml(f"Chapter {i + 1}", "\n".join(parts))))
+    write_epub(os.path.join(out, "margins.epub"), "margins", chapters)
+
+
+def main():
+    if len(sys.argv) != 2:
+        print(__doc__)
+        sys.exit(1)
+    out = sys.argv[1]
+    os.makedirs(out, exist_ok=True)
+    make_basic(out)
+    make_footnotes(out, separate=True)
+    make_footnotes(out, separate=False)
+    make_short_chapters(out)
+    make_margins(out)
+    for f in sorted(os.listdir(out)):
+        if f.endswith(".epub"):
+            print(os.path.join(out, f), os.path.getsize(os.path.join(out, f)))
+
+
+if __name__ == "__main__":
+    main()
