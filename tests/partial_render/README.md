@@ -53,7 +53,9 @@ build/compare_partial_render --css cr3gui/data/html5.css \
 ```
 
 `--list-pages` prints every page of both renderings (with each footnote's
-position and height). `--legacy` uses legacy block rendering, `--extra-css`
+position and height). `--legacy` uses legacy block rendering, `--block-flags` other block
+rendering flags (eg. `0x03375131`, KOReader's "book" mode, which unlike the default
+full-featured flags doesn't allow page breaks when no content precedes), `--extra-css`
 appends a stylesheet.
 
 Besides comparing the final pages, the tool checks that each page drawn while

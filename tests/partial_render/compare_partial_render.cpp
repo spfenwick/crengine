@@ -58,6 +58,7 @@ struct Options {
     bool verbose = false;
     bool list_pages = false;
     bool legacy = false;
+    long block_flags = -1;  // block rendering flags (-1: default, full featured)
     bool time_first_page = false;
     std::string chapters;   // for --time-first-page: comma-separated fragment indexes
     int repeat = 3;
@@ -105,6 +106,7 @@ static void usage() {
         "  --max-report N        list at most N differing pages (default 20)\n"
         "  --extra-css FILE      append a stylesheet to the main one (repeatable)\n"
         "  --legacy              use legacy (non enhanced) block rendering\n"
+        "  --block-flags N       block rendering flags (eg. 0x03375131, KOReader's \"book\" mode)\n"
         "  --time-first-page     instead of comparing, time the first page drawn after the\n"
         "                        font change, with partial and with full rerendering\n"
         "  --chapters LIST       with --time-first-page: fragment indexes (eg. 0,10,20), default\n"
@@ -148,6 +150,7 @@ static bool parseArgs(int argc, char ** argv, Options & o) {
         else if (a == "-v") o.verbose = true;
         else if (a == "--list-pages") o.list_pages = true;
         else if (a == "--legacy") o.legacy = true;
+        else if (a == "--block-flags") o.block_flags = strtol(next("--block-flags"), NULL, 0);
         else if (a == "--time-first-page") o.time_first_page = true;
         else if (a == "--chapters") o.chapters = next("--chapters");
         else if (a == "--repeat") o.repeat = atoi(next("--repeat"));
@@ -228,7 +231,8 @@ static void setupView(LVDocView & view, const Options & o, const std::string & c
     view.setPageMargins(lvRect(o.margin, o.margin, o.margin, o.margin));
     CRPropRef props = LVCreatePropsContainer();
     props->setBool(PROP_FOOTNOTES, o.footnotes);
-    props->setInt(PROP_RENDER_BLOCK_RENDERING_FLAGS, o.legacy ? 0 : DEF_RENDER_BLOCK_RENDERING_FLAGS);
+    props->setInt(PROP_RENDER_BLOCK_RENDERING_FLAGS, o.legacy ? 0
+                    : o.block_flags >= 0 ? (int)o.block_flags : DEF_RENDER_BLOCK_RENDERING_FLAGS);
     view.propsApply(props);
     view.setStyleSheet(lString8(css.c_str()));
     if (!o.face.empty())
@@ -754,7 +758,7 @@ int main(int argc, char ** argv) {
     printf("page %dx%d margin %d, font %d -> %d%s, order %s%s%s%s\n", o.width, o.height, o.margin,
            o.from_font, o.to_font, o.first_open ? " (first open)" : "", o.order.c_str(), o.no_chapter_breaks ? ", no chapter breaks" : "",
            o.footnotes ? ", in-page footnotes on" : ", in-page footnotes off",
-           o.legacy ? ", legacy rendering" : "");
+           o.legacy ? ", legacy rendering" : o.block_flags >= 0 ? ", custom block rendering flags" : "");
 
     LVColorDrawBuf buf(o.width, o.height, 32);
     std::vector<PageRec> partial, full, fresh;
