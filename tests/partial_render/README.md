@@ -64,6 +64,15 @@ corrected.
 `--help` lists the other options (page size, margins, font sizes, visit order, `--no-chapter-breaks`,
 `--no-footnotes`).
 
+## Timing
+
+`--time-first-page` times, for some chapters (`--chapters 0,10,20`, default
+first, middle and last), the first page drawn after a font size change: the
+font change itself, the draw of the chapter's first page (which does the
+partial rerenderings), and the draw of the next chapter's first page. As a
+reference, it also times a full rerendering and drawing the same page. Each
+measure is the fastest of `--repeat` runs (default 3).
+
 ## Test books
 
 | Book | Exercises |
@@ -79,6 +88,10 @@ corrected.
 | `fn-before-same.epub` | footnotes placed before their links in the chapter |
 | `fn-nonlinear.epub` | notes file marked `linear="no"` (non-linear flow) |
 | `fn-nohint-separate.epub` | footnotes without the in-page hint in the book CSS: use with `--extra-css tests/partial_render/footnotes-by-epub-type.css` |
+
+For timing, `large-plain`, `large-same` and `large-separate` have 40
+chapters of about 20 pages each (no footnotes, footnotes in each chapter,
+footnotes in a separate notes file).
 
 `-same` books keep each chapter's notes in that chapter, `-separate` books put
 all notes in a separate `notes.xhtml`.
