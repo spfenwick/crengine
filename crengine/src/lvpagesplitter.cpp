@@ -170,11 +170,12 @@ void LVRendPageContext::getEmptyFootNoteIds( lString32Collection & ids )
     }
 }
 
-void LVRendPageContext::addExternalFootNoteLine( lString32 id, int starty, int endy, int flags )
+void LVRendPageContext::addExternalFootNoteLine( lString32 id, int starty, int endy, int flags, lUInt32 node_index )
 {
     if ( !page_list )
         return;
     LVFootNoteRef note = getOrCreateFootNote( id, true, true ); // make actual, allow appending
+    note.get()->setNodeIndex( node_index );
     LVRendLineInfo * line = new LVRendLineInfo(starty, endy, flags | RN_SPLIT_FOOT_NOTE, current_flow);
     external_footnote_lines.add( line );
     note.get()->addLine( line );
@@ -1163,7 +1164,7 @@ public:
                 if ( note_bottom >= 0 ) {
                     // Some previous lines fitted: add them to current page
                     int note_height = note_bottom - note_top;
-                    cur_page_footnotes.add( LVPageFootNoteInfo( note_top, note_height ) );
+                    cur_page_footnotes.add( LVPageFootNoteInfo( note_top, note_height, note->getNodeIndex() ) );
                     if (cur_page_footnotes_h == 0)
                         cur_page_footnotes_h = footnote_margin;
                     cur_page_footnotes_h += note_height;
@@ -1186,7 +1187,7 @@ public:
         // Add this footnote (or the remaining part of it) to current page
         int note_height = note_bottom - note_top;
         if ( note_height > 0 ) {
-            cur_page_footnotes.add( LVPageFootNoteInfo( note_top, note_height ) );
+            cur_page_footnotes.add( LVPageFootNoteInfo( note_top, note_height, note->getNodeIndex() ) );
             if (cur_page_footnotes_h == 0)
                 cur_page_footnotes_h = footnote_margin;
             cur_page_footnotes_h += note_height;
@@ -1556,6 +1557,8 @@ void LVRendPageList::replacePages(int old_y, int old_h, LVRendPageList * pages, 
         for ( int i=0; i < length(); i++ ) {
             LVRendPageInfo * pi = ((*this)[i]);
             for ( int j=0; j < pi->footnotes.length(); j++ ) {
+                if ( pi->footnotes[j].node )
+                    continue; // relative to its node: not affected
                 if ( pi->footnotes[j].start >= old_y + old_h )
                     pi->footnotes[j].start += next_pages_shift_y;
             }

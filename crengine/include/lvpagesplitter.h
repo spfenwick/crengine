@@ -69,11 +69,16 @@ class LVPageFootNoteInfo {
 public:
     int start;
     int height;
+    // For partial rerendering: when not 0, the footnote content is located in
+    // another DocFragment, in the node with this data index, and 'start' is
+    // relative to the top of this node (so it is not affected by shifts of
+    // DocFragments). Not serialized.
+    lUInt32 node;
     LVPageFootNoteInfo()
-    : start(0), height(0)
+    : start(0), height(0), node(0)
     { }
-    LVPageFootNoteInfo( int s, int h )
-    : start(s), height(h) 
+    LVPageFootNoteInfo( int s, int h, lUInt32 n=0 )
+    : start(s), height(h), node(n)
     { }
 };
 
@@ -334,11 +339,20 @@ class LVFootNote : public LVRefCounter {
     lString32 id;
     bool is_actual; // set when a LVFootNote holds text (it should then never become a proxy to another one)
     LVFootNote * actual_footnote; // when set, this LVFootNote is a proxy to this actual_footnote
+    lUInt32 node_index; // for partial rerendering: node holding content located in another DocFragment
     CompactArray<LVRendLineInfo*, 2, 4> lines;
 public:
     LVFootNote( lString32 noteId )
-        : id(noteId), is_actual(false), actual_footnote(NULL)
+        : id(noteId), is_actual(false), actual_footnote(NULL), node_index(0)
     {
+    }
+    lUInt32 getNodeIndex() {
+        if ( actual_footnote )
+            return actual_footnote->node_index;
+        return node_index;
+    }
+    void setNodeIndex( lUInt32 index ) {
+        node_index = index;
     }
     bool isActual() {
         return is_actual;
@@ -571,9 +585,10 @@ public:
     void getEmptyFootNoteIds( lString32Collection & ids );
 
     /// For partial rerendering: add to the footnote 'id' a line of content
-    /// located elsewhere in the document. Unlike AddLine(), the line is not
-    /// added to the content flow to be split into pages.
-    void addExternalFootNoteLine( lString32 id, int starty, int endy, int flags );
+    /// located in another DocFragment, in the node with data index 'node_index'
+    /// ('starty' and 'endy' being relative to this node's top). Unlike AddLine(),
+    /// the line is not added to the content flow to be split into pages.
+    void addExternalFootNoteLine( lString32 id, int starty, int endy, int flags, lUInt32 node_index );
 
     /// For partial rerendering: access to the footnotes met
     LVHashTable<lString32, LVFootNoteRef> & getFootNotes() { return footNotes; }
