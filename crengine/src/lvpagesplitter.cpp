@@ -53,7 +53,7 @@ static LVRendPageContext * main_context = NULL;
 LVRendPageContext::LVRendPageContext(LVRendPageList * pageList, int pageHeight, int docFontSize, bool gatherLines)
     : callback(NULL), totalFinalBlocks(0)
     , renderedFinalBlocks(0), lastPercent(-1), page_list(pageList), page_h(pageHeight)
-    , doc_font_size(docFontSize), gather_lines(gatherLines), current_flow(0), max_flow(0), current_flow_empty(false)
+    , doc_font_size(docFontSize), gather_lines(gatherLines), current_flow(0), max_flow(0), current_flow_empty(false), keep_leftover_footnotes(false)
     , footNotes(64), curr_note(NULL)
 {
     if ( callback ) {
@@ -851,12 +851,15 @@ public:
     LVArray<LVPageFootNoteInfo> cur_page_footnotes;
     LVArray<LVFootNote *> cur_page_seen_footnotes; // footnotes already on this page, to avoid duplicates
     LVArray<LVFootNote *> delayed_footnotes; // footnotes to be displayed on a next page
+    LVArray<LVPageFootNoteInfo> * leftover_footnotes; // when set, where to keep footnotes pending at end
 
-    PageSplitState2(LVRendPageList * pl, LVPtrVector<LVRendLineInfo> & ls, int pageHeight, int docFontSize)
+    PageSplitState2(LVRendPageList * pl, LVPtrVector<LVRendLineInfo> & ls, int pageHeight, int docFontSize,
+                    const LVArray<LVPageFootNoteInfo> * carried=NULL, LVArray<LVPageFootNoteInfo> * leftover=NULL)
         : page_list(pl) // output
         , lines(ls)     // input
         , page_height(pageHeight) // parameters
         , doc_font_size(docFontSize)
+        , leftover_footnotes(leftover)
     {
         footnote_margin = FOOTNOTE_MARGIN_REM * doc_font_size;
         nb_lines = lines.length();
@@ -864,6 +867,34 @@ public:
         // With FB2 books with a cover, a first page has already been added
         // by ldomDocument::render(), and the first content line's y is not 0
         resetCurPageData(nb_lines ? lines[0]->getStart() : 0);
+        if ( carried && carried->length() > 0 ) {
+            // Footnotes left over at the end of the previous DocFragment (partial
+            // rerendering): they start our first page, as with a full rendering.
+            for ( int i=0; i < carried->length(); i++ ) {
+                const LVPageFootNoteInfo & fn = (*carried)[i];
+                cur_page_footnotes.add( fn );
+                if ( cur_page_footnotes_h == 0 )
+                    cur_page_footnotes_h = footnote_margin;
+                cur_page_footnotes_h += fn.height;
+                accountFootnoteLine();
+            }
+        }
+    }
+
+    // Footnotes still pending at the end: the last flushCurrentPage() pushed any
+    // delayed footnotes to a new page, which would otherwise never be added.
+    void handlePendingFootnotesAtEnd() {
+        if ( cur_page_nb_footnotes_lines > 0 && cur_page_nb_lines == 0 ) {
+            if ( leftover_footnotes ) {
+                // Keep them, to be carried to the next DocFragment's first page
+                leftover_footnotes->add( cur_page_footnotes );
+                cur_page_footnotes.reset();
+            }
+            else {
+                // Add them on a footnotes-only page
+                flushCurrentPage(false);
+            }
+        }
     }
 
     void resetCurPageData(int page_top) {
@@ -1281,8 +1312,10 @@ public:
         // table rows (TR), so a table row will usually not be splitted among
         // multiple pages, but pushed to the next page (except when a single row
         // can't fit on a page: we'll then split inside that unit of slice).
-        if (nb_lines == 0)
+        if (nb_lines == 0) {
+            handlePendingFootnotesAtEnd();
             return;
+        }
         // Some of these lines can be flagged to indicate they should stick
         // together: if not enough room at a bottom of a page, they can force
         // a new page so they have more room at the top of the next page. This
@@ -1342,6 +1375,7 @@ public:
                 flushCurrentPage();
             }
         }
+        handlePendingFootnotesAtEnd();
     }
 };
 #endif // !USE_LEGACY_PAGESPLITTER
@@ -1355,7 +1389,9 @@ void LVRendPageContext::split()
     #endif
 
 #ifndef USE_LEGACY_PAGESPLITTER
-    PageSplitState2 s(page_list, lines, page_h, doc_font_size);
+    leftover_footnotes.clear();
+    PageSplitState2 s(page_list, lines, page_h, doc_font_size, &carried_footnotes,
+                      keep_leftover_footnotes ? &leftover_footnotes : NULL);
     s.splitToPages();
 
 #else
@@ -1405,6 +1441,7 @@ void LVRendPageContext::Finalize()
     lines.clear();
     footNotes.clear();
     external_footnote_lines.clear();
+    carried_footnotes.clear();
     if ( main_context == this ) {
         main_context = NULL;
     }

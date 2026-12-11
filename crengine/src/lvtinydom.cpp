@@ -3977,6 +3977,7 @@ ldomDocument::ldomDocument()
 , _doc_pages(NULL)
 , _partial_footnotes(64)
 , _standalone_footnotes(64)
+, _fragment_footnotes(64)
 #endif
 , lists(100)
 , _parsingDocFragmentIdx(-1)
@@ -4032,6 +4033,7 @@ ldomDocument::ldomDocument( ldomDocument & doc )
 , _doc_pages(NULL)
 , _partial_footnotes(64)
 , _standalone_footnotes(64)
+, _fragment_footnotes(64)
 #endif
 , _container(doc._container)
 , lists(100)
@@ -5463,6 +5465,18 @@ void ldomDocument::clearPartialFootNotes() {
         delete p->value;
     _partial_footnotes.clear();
     _standalone_footnotes.clear();
+    LVHashTable<lUInt32, FragmentFootNotes *>::iterator fit = _fragment_footnotes.forwardIterator();
+    LVHashTable<lUInt32, FragmentFootNotes *>::pair * fp;
+    while ( (fp = fit.next()) )
+        delete fp->value;
+    _fragment_footnotes.clear();
+}
+
+static lUInt32 footNotesSignature( const LVArray<LVPageFootNoteInfo> & notes ) {
+    lUInt32 sig = 0; // 0 for none
+    for ( int i=0; i < notes.length(); i++ )
+        sig = ((sig * 31 + (lUInt32)notes[i].start) * 31 + (lUInt32)notes[i].height) * 31 + notes[i].node + 1;
+    return sig;
 }
 
 static ldomNode * getDocFragmentOf( ldomNode * node ) {
@@ -5823,13 +5837,81 @@ bool ldomDocument::partialRender( ldomNode * node ) {
     _renderedBlockCache.restoreSize(); // Restore original cache size
     savePartialFootNotes( context, frag_parent );
     addPartialFootNotes( context, node );
+    // Footnotes left over at the end of the previous DocFragment (if it has been
+    // rendered for the current rendering) start our first page, as with a full
+    // rendering. And we keep ours for the next DocFragment (unless we are the last).
+    int nb_frag_siblings = frag_parent->getChildCount();
+    bool is_last_fragment = node->getNodeIndex() == nb_frag_siblings - 1;
+    lUInt32 carried_signature = 0;
+    if ( node->getNodeIndex() > 0 ) {
+        ldomNode * prev = frag_parent->getChildNode( node->getNodeIndex() - 1 );
+        FragmentFootNotes * pff = _fragment_footnotes.get( prev->getDataIndex() );
+        if ( pff && pff->rendering_hash == _doc_rendering_hash && pff->leftover.length() > 0
+                 && _rendered_fragments.get(prev->getDataIndex()) == _doc_rendering_hash ) {
+            lvRect prev_rc;
+            prev->getAbsRect( prev_rc );
+            LVArray<LVPageFootNoteInfo> carried;
+            for ( int i=0; i < pff->leftover.length(); i++ ) {
+                LVPageFootNoteInfo fn = pff->leftover[i];
+                if ( !fn.node )
+                    fn.start += prev_rc.top;
+                carried.add( fn );
+            }
+            context.setCarriedFootNotes( carried );
+            carried_signature = footNotesSignature( pff->leftover );
+        }
+    }
+    context.setKeepLeftoverFootNotes( !is_last_fragment );
     context.Finalize(); // build the new pages
+    {
+        FragmentFootNotes * ff = _fragment_footnotes.get( node->getDataIndex() );
+        if ( !ff ) {
+            ff = new FragmentFootNotes();
+            _fragment_footnotes.set( node->getDataIndex(), ff );
+        }
+        ff->rendering_hash = _doc_rendering_hash;
+        ff->carried_signature = carried_signature;
+        ff->leftover.clear();
+        const LVArray<LVPageFootNoteInfo> & leftover = context.getLeftoverFootNotes();
+        for ( int i=0; i < leftover.length(); i++ ) {
+            LVPageFootNoteInfo fn = leftover[i];
+            if ( !fn.node )
+                fn.start -= base_y; // relative to our top
+            ff->leftover.add( fn );
+        }
+        if ( !is_last_fragment ) {
+            // If the next DocFragment has been rendered for the current rendering,
+            // but with other carried footnotes than ours, have it rerendered when drawn
+            ldomNode * next = frag_parent->getChildNode( node->getNodeIndex() + 1 );
+            if ( _rendered_fragments.get(next->getDataIndex()) == _doc_rendering_hash ) {
+                FragmentFootNotes * nff = _fragment_footnotes.get( next->getDataIndex() );
+                lUInt32 next_carried = (nff && nff->rendering_hash == _doc_rendering_hash) ? nff->carried_signature : 0;
+                if ( next_carried != footNotesSignature( ff->leftover ) )
+                    _rendered_fragments.set( next->getDataIndex(), 0 );
+            }
+        }
+    }
+    {
+        // Footnote nodes of this DocFragment that had been laid out on their own
+        // now have their position in the document
+        LVArray<lUInt32> to_remove;
+        LVHashTable<lUInt32, StandaloneFootNote>::iterator sit = _standalone_footnotes.forwardIterator();
+        LVHashTable<lUInt32, StandaloneFootNote>::pair * sp;
+        while ( (sp = sit.next()) ) {
+            ldomNode * fnode = getTinyNode( sp->key );
+            if ( fnode && getDocFragmentOf( fnode ) == node )
+                to_remove.add( sp->key );
+        }
+        for ( int i=0; i < to_remove.length(); i++ )
+            _standalone_footnotes.remove( to_remove[i] );
+    }
         // In-page footnotes located in other DocFragments are included: these DocFragments
         // have been laid out first (by prepareLinkedFootNotes()), and their footnotes
         // lines have been added by addPartialFootNotes(), relative to their node.
-        // Remaining difference with a full rendering: footnotes delayed at the end of the
-        // previous DocFragment are not carried over to our first page (they stay on a
-        // footnotes-only page at the end of the previous DocFragment).
+        // Footnotes delayed at the end of the previous DocFragment are carried over to
+        // our first page if it has been rendered for the current rendering. If it is
+        // rendered later with different leftover footnotes, we will be marked to be
+        // rerendered (see above).
 
     // Reset this DocFragment relative y to our expected value
     {

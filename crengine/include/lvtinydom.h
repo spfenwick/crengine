@@ -2793,6 +2793,17 @@ private:
         StandaloneFootNote(int x, lUInt32 h) : parent_content_x(x), rendering_hash(h) {}
     };
     LVHashTable<lUInt32, StandaloneFootNote> _standalone_footnotes;
+    // Per DocFragment (by data index), for the rendering it was partially rendered for:
+    // the footnotes left over at its end (with 'start' relative to its top when not
+    // node-relative), to be carried to the next DocFragment's first page, and the
+    // signature of the footnotes it got carried in from the previous one.
+    struct FragmentFootNotes {
+        lUInt32 rendering_hash;
+        LVArray<LVPageFootNoteInfo> leftover;
+        lUInt32 carried_signature;
+        FragmentFootNotes() : rendering_hash(0), carried_signature(0) {}
+    };
+    LVHashTable<lUInt32, FragmentFootNotes *> _fragment_footnotes;
     void clearPartialFootNotes();
     void savePartialFootNotes( LVRendPageContext & context, ldomNode * fragment_parent );
     void addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment );
