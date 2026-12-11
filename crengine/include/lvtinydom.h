@@ -2751,6 +2751,20 @@ private:
     // mapping of DocFragment node dataIndex to the _doc_rendering_hash that this docFragment is currently rendered for
     LVHashTable<lUInt32, lUInt32> _rendered_fragments;
     LVRendPageList * _doc_pages; // pointer to LVDocView's m_pages
+    // In-page footnotes content met when partially rerendering a DocFragment, so
+    // they can be shown in the pages of other DocFragments linking to them.
+    struct PartialFootNote {
+        lUInt32 fragment_data_index; // DocFragment containing the footnote
+        lUInt32 rendering_hash;      // _doc_rendering_hash it was rendered for
+        LVArray<int> starts;         // lines, with start relative to the DocFragment top
+        LVArray<int> heights;
+        LVArray<int> flags;
+    };
+    LVHashTable<lString32, PartialFootNote *> _partial_footnotes;
+    void clearPartialFootNotes();
+    void savePartialFootNotes( LVRendPageContext & context, ldomNode * fragment, int fragment_top );
+    void addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment, int next_fragments_shift_y );
+    void partialRenderLinkedFootNotesFragments( ldomNode * fragment );
 #endif
 
     lString32 _docStylesheetFileName;

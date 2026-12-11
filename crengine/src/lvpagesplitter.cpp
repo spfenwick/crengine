@@ -159,6 +159,27 @@ void LVRendPageContext::leaveFootNote()
     // -cr-hint: extend-footnote-inpage
 }
 
+void LVRendPageContext::getEmptyFootNoteIds( lString32Collection & ids )
+{
+    LVHashTable<lString32, LVFootNoteRef>::iterator it = footNotes.forwardIterator();
+    LVHashTable<lString32, LVFootNoteRef>::pair * p;
+    while ( (p = it.next()) ) {
+        LVFootNote * note = p->value.get();
+        if ( note && !note->isActual() && note->empty() )
+            ids.add( p->key );
+    }
+}
+
+void LVRendPageContext::addExternalFootNoteLine( lString32 id, int starty, int endy, int flags )
+{
+    if ( !page_list )
+        return;
+    LVFootNoteRef note = getOrCreateFootNote( id, true, true ); // make actual, allow appending
+    LVRendLineInfo * line = new LVRendLineInfo(starty, endy, flags | RN_SPLIT_FOOT_NOTE, current_flow);
+    external_footnote_lines.add( line );
+    note.get()->addLine( line );
+}
+
 void LVRendPageContext::newFlow( bool nonlinear )
 {
     /// A new non-linear flow gets the next number
@@ -1382,6 +1403,7 @@ void LVRendPageContext::Finalize()
     split();
     lines.clear();
     footNotes.clear();
+    external_footnote_lines.clear();
     if ( main_context == this ) {
         main_context = NULL;
     }
