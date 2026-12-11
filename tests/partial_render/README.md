@@ -1,0 +1,77 @@
+# Partial rerendering comparison
+
+`compare_partial_render` checks whether partial rerendering
+(`ldomDocument::enablePartialRerendering()`) produces the same pages as a full
+rendering, page by page, including where pages break.
+
+For one EPUB it:
+
+1. renders the book at an initial font size, enables partial rerendering,
+   and changes the font size;
+2. visits each DocFragment (in sequential, reverse or shuffled order) and draws
+   a page in it, so it gets partially rerendered, then draws every page until
+   no more partial rerendering happens;
+3. records every page: start/end xpointers, footnotes, and a hash of the
+   drawn pixels;
+4. disables partial rerendering, which forces a full rerendering of the same
+   document, and records every page again;
+5. also records a freshly loaded document rendered directly at the final font
+   size, to check that the reference itself is stable.
+
+Pages are compared per DocFragment: the k-th page starting in fragment f in
+one rendering against the k-th in the other, so a difference in one chapter
+does not show up as a difference in every later chapter. Output columns:
+pages per rendering, pages with identical pixels, identical content range, and
+identical footnotes.
+
+## Build
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+      -DBUILD_PARTIAL_RENDER_TEST=ON
+ninja -C build compare_partial_render
+```
+
+## Run
+
+All scenarios on the generated test books:
+
+```sh
+tests/partial_render/run_all.sh build/compare_partial_render
+```
+
+One book, keeping images of differing pages (partial | full | differing
+pixels in red, as PPM):
+
+```sh
+python3 tests/partial_render/make_partial_render_test_epubs.py /tmp/epubs
+L=/usr/share/fonts/truetype/liberation
+build/compare_partial_render --css cr3gui/data/html5.css \
+    --font $L/LiberationSerif-Regular.ttf --font $L/LiberationSerif-Bold.ttf \
+    --font $L/LiberationSerif-Italic.ttf --font $L/LiberationSerif-BoldItalic.ttf \
+    --face "Liberation Serif" --dump-dir /tmp/diffs /tmp/epubs/basic.epub
+```
+
+`--list-pages` prints every page of both renderings. `--help` lists the other
+options (page size, margins, font sizes, visit order, `--no-chapter-breaks`,
+`--no-footnotes`).
+
+## Test books
+
+| Book | Exercises |
+|---|---|
+| `basic.epub` | chapters of varied length, headings, lists, tables, blockquotes |
+| `margins.epub` | large margins on the first/last block of each chapter |
+| `short-chapters.epub` | 40 chapters shorter than a page (use with `--no-chapter-breaks`) |
+| `footnotes-same.epub` | in-page footnotes in the same chapter as their links |
+| `footnotes-separate.epub` | in-page footnotes in a separate notes file |
+
+The EPUBs include 40 KB of stored padding: crengine creates a cache file, which
+partial rerendering requires, only for files of at least 30 KB.
+
+## Notes
+
+- The tool works on any EPUB with at least two DocFragments, not only the
+  generated ones.
+- Pixel hashes depend on the fonts and on the libraries crengine was built
+  with, so compare runs made with the same build.

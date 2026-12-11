@@ -1,0 +1,525 @@
+// compare_partial_render: check whether partial rerendering produces the same
+// pages as a full rendering.
+//
+// For one EPUB, it:
+//   1. loads and fully renders the book at the initial font size, enables
+//      partial rerendering, then changes the font size;
+//   2. visits every DocFragment in the chosen order, drawing a page in each so
+//      it gets partially rerendered, then sweeps all pages until no more
+//      partial rerenderings happen;
+//   3. records every page: its content range (xpointers), its footnotes and a
+//      hash of the drawn pixels;
+//   4. disables partial rerendering, which forces a full rerendering of the
+//      same view, and records every page again (the reference);
+//   5. optionally, also records a freshly loaded document rendered directly
+//      at the final font size (a check that the reference itself is stable).
+//
+// Pages are compared per DocFragment (the k-th page starting in fragment f in
+// one rendering against the k-th in the other), so that a difference in one
+// chapter does not show up as differences in all following chapters.
+//
+// Exit status: 0 if all pages are pixel-identical, 1 if any differ, 2 on error.
+
+#include "lvdocview.h"
+#include "lvfntman.h"
+#include "lvrend.h"
+#include "lvtinydom.h"
+#include "fb2def.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct Options {
+    std::string epub;
+    std::string css_file;
+    std::vector<std::string> fonts;
+    std::string face;
+    int width = 600;
+    int height = 800;
+    int margin = 20;
+    int from_font = 22;
+    int to_font = 28;
+    std::string order = "sequential"; // sequential | reverse | shuffle
+    bool no_chapter_breaks = false;
+    bool footnotes = true;
+    bool fresh_reference = true;
+    std::string cache_dir = "/tmp/compare_partial_render_cache";
+    std::string dump_dir;   // when set, write images of differing pages here
+    int max_report = 20;    // max differing pages listed
+    bool verbose = false;
+    bool list_pages = false;
+};
+
+struct PageRec {
+    int fragment = -1;        // index of the DocFragment the page starts in
+    int index_in_fragment = 0;
+    int y = 0;
+    int h = 0;
+    std::string start;        // xpointer of page start
+    std::string end;          // xpointer of page end
+    std::string footnotes;    // summary of footnotes: "count:total_height"
+    unsigned long long hash = 0;
+    std::string raw_path;     // raw pixels, when dumping
+};
+
+static void usage() {
+    fprintf(stderr,
+        "usage: compare_partial_render [options] BOOK.epub\n"
+        "  --css FILE            main stylesheet (eg. cr3gui/data/html5.css)  [required]\n"
+        "  --font FILE           register a font file (repeatable)            [required]\n"
+        "  --face NAME           default font face name\n"
+        "  --page WxH            page size in pixels (default 600x800)\n"
+        "  --margin N            page margins in pixels (default 20)\n"
+        "  --from-font N         initial font size (default 22)\n"
+        "  --to-font N           font size after the change (default 28)\n"
+        "  --order O             fragment visit order: sequential, reverse, shuffle\n"
+        "  --no-chapter-breaks   append 'DocFragment { page-break-before: auto !important }'\n"
+        "  --no-footnotes        disable in-page footnotes\n"
+        "  --no-fresh-reference  skip the fresh-load reference check\n"
+        "  --cache-dir DIR       crengine cache dir (default /tmp/compare_partial_render_cache)\n"
+        "  --dump-dir DIR        write PPM images (partial | full | diff) of differing pages\n"
+        "  --max-report N        list at most N differing pages (default 20)\n"
+        "  --list-pages          print the page lists of each rendering\n"
+        "  -v                    verbose\n");
+}
+
+static bool parseArgs(int argc, char ** argv, Options & o) {
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        auto next = [&](const char * name) -> const char * {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "missing value for %s\n", name);
+                exit(2);
+            }
+            return argv[++i];
+        };
+        if (a == "--css") o.css_file = next("--css");
+        else if (a == "--font") o.fonts.push_back(next("--font"));
+        else if (a == "--face") o.face = next("--face");
+        else if (a == "--page") {
+            if (sscanf(next("--page"), "%dx%d", &o.width, &o.height) != 2) return false;
+        }
+        else if (a == "--margin") o.margin = atoi(next("--margin"));
+        else if (a == "--from-font") o.from_font = atoi(next("--from-font"));
+        else if (a == "--to-font") o.to_font = atoi(next("--to-font"));
+        else if (a == "--order") o.order = next("--order");
+        else if (a == "--no-chapter-breaks") o.no_chapter_breaks = true;
+        else if (a == "--no-footnotes") o.footnotes = false;
+        else if (a == "--no-fresh-reference") o.fresh_reference = false;
+        else if (a == "--cache-dir") o.cache_dir = next("--cache-dir");
+        else if (a == "--dump-dir") o.dump_dir = next("--dump-dir");
+        else if (a == "--max-report") o.max_report = atoi(next("--max-report"));
+        else if (a == "-v") o.verbose = true;
+        else if (a == "--list-pages") o.list_pages = true;
+        else if (!a.empty() && a[0] == '-') { fprintf(stderr, "unknown option %s\n", a.c_str()); return false; }
+        else o.epub = a;
+    }
+    if (o.order != "sequential" && o.order != "reverse" && o.order != "shuffle") return false;
+    return !o.epub.empty() && !o.css_file.empty() && !o.fonts.empty();
+}
+
+static std::string readFile(const std::string & path) {
+    std::string s;
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) return s;
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) s.append(buf, n);
+    fclose(f);
+    return s;
+}
+
+static void removeDirContents(const std::string & dir) {
+    DIR * d = opendir(dir.c_str());
+    if (!d) return;
+    while (struct dirent * e = readdir(d)) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        unlink((dir + "/" + e->d_name).c_str());
+    }
+    closedir(d);
+}
+
+static void makeDirs(const std::string & dir) {
+    for (size_t i = 1; i <= dir.size(); i++) {
+        if (i == dir.size() || dir[i] == '/')
+            mkdir(dir.substr(0, i).c_str(), 0755);
+    }
+}
+
+static int fragmentIndexOf(ldomNode * node) {
+    while (node && !node->isNull()) {
+        if (node->isElement() && node->getNodeId() == el_DocFragment)
+            return node->getNodeIndex();
+        node = node->getParentNode();
+    }
+    return -1;
+}
+
+static unsigned long long hashBuffer(LVColorDrawBuf & buf) {
+    unsigned long long h = 1469598103934665603ULL; // FNV-1a 64
+    int row_bytes = buf.GetWidth() * 4;
+    for (int y = 0; y < buf.GetHeight(); y++) {
+        const lUInt8 * p = buf.GetScanLine(y);
+        for (int x = 0; x < row_bytes; x++) {
+            h ^= p[x];
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
+static void writeRaw(LVColorDrawBuf & buf, const std::string & path) {
+    FILE * f = fopen(path.c_str(), "wb");
+    if (!f) return;
+    for (int y = 0; y < buf.GetHeight(); y++)
+        fwrite(buf.GetScanLine(y), 4, buf.GetWidth(), f);
+    fclose(f);
+}
+
+static void setupView(LVDocView & view, const Options & o, const std::string & css, int font_size) {
+    view.setViewMode(DVM_PAGES, 1);
+    view.setShowCover(false);
+    view.setPageHeaderInfo(0);
+    view.Resize(o.width, o.height);
+    view.setPageMargins(lvRect(o.margin, o.margin, o.margin, o.margin));
+    CRPropRef props = LVCreatePropsContainer();
+    props->setBool(PROP_FOOTNOTES, o.footnotes);
+    props->setInt(PROP_RENDER_BLOCK_RENDERING_FLAGS, DEF_RENDER_BLOCK_RENDERING_FLAGS);
+    view.propsApply(props);
+    view.setStyleSheet(lString8(css.c_str()));
+    if (!o.face.empty())
+        view.setDefaultFontFace(lString8(o.face.c_str()));
+    view.setFontSize(font_size);
+    view.setMinFileSizeToCache(0);
+}
+
+static std::vector<ldomNode *> docFragments(LVDocView & view) {
+    std::vector<ldomNode *> res;
+    ldomNode * body = view.getDocument()->getRootNode()->getChildNode(0);
+    if (!body) return res;
+    for (int i = 0; i < (int)body->getChildCount(); i++) {
+        ldomNode * n = body->getChildNode(i);
+        if (n->isElement() && n->getNodeId() == el_DocFragment)
+            res.push_back(n);
+    }
+    return res;
+}
+
+// Record all pages of the view. Returns false if drawing them caused partial
+// rerenderings (meaning the state was not stable).
+static bool capturePages(LVDocView & view, LVColorDrawBuf & buf, std::vector<PageRec> & pages,
+                         const Options & o, const std::string & label) {
+    ldomDocument * doc = view.getDocument();
+    lUInt32 count_before = doc->getPartialRerenderingsCount();
+    pages.clear();
+    int n = view.getPageCount(true);
+    std::map<int, int> per_fragment;
+    for (int p = 0; p < n; p++) {
+        view.goToPage(p, true);
+        buf.Clear(0xFFFFFF);
+        // Draw this exact page (Draw(buf) could first move to the position
+        // remembered from before the last rendering).
+        view.Draw(buf, -1, p, false, false);
+        if (doc->getPartialRerenderingsCount() != count_before)
+            return false;
+        PageRec r;
+        LVRendPageInfo * pi = (*view.getPageList())[p];
+        r.y = pi->start;
+        r.h = pi->height;
+        int fn_h = 0;
+        for (int i = 0; i < pi->footnotes.length(); i++)
+            fn_h += pi->footnotes[i].height;
+        char tmp[64];
+        snprintf(tmp, sizeof(tmp), "%d:%d", pi->footnotes.length(), fn_h);
+        r.footnotes = tmp;
+        LVRef<ldomXRange> range = view.getPageDocumentRange(p);
+        if (!range.isNull()) {
+            r.start = UnicodeToUtf8(range->getStart().toString()).c_str();
+            r.end = UnicodeToUtf8(range->getEnd().toString()).c_str();
+            r.fragment = fragmentIndexOf(range->getStart().getNode());
+        }
+        r.index_in_fragment = per_fragment[r.fragment]++;
+        r.hash = hashBuffer(buf);
+        if (!o.dump_dir.empty()) {
+            r.raw_path = o.dump_dir + "/" + label + "_" + std::to_string(p) + ".raw";
+            writeRaw(buf, r.raw_path);
+        }
+        pages.push_back(r);
+    }
+    return true;
+}
+
+// Make every DocFragment partially rerendered, visiting them in the given order,
+// then sweep all pages until no more partial rerendering happens.
+static int visitAll(LVDocView & view, LVColorDrawBuf & buf, const Options & o) {
+    ldomDocument * doc = view.getDocument();
+    std::vector<ldomNode *> frags = docFragments(view);
+    std::vector<int> order;
+    for (int i = 0; i < (int)frags.size(); i++) order.push_back(i);
+    if (o.order == "reverse") {
+        std::vector<int> r(order.rbegin(), order.rend());
+        order = r;
+    } else if (o.order == "shuffle") {
+        srand(12345);
+        for (int i = (int)order.size() - 1; i > 0; i--) std::swap(order[i], order[rand() % (i + 1)]);
+    }
+    for (int idx : order) {
+        ldomXPointer xp(frags[idx], 0);
+        view.goToBookmark(xp);
+        lUInt32 before = doc->getPartialRerenderingsCount();
+        view.Draw(buf, false);
+        if (o.verbose)
+            printf("  visit fragment %d: %u partial rerendering(s)\n", idx,
+                   doc->getPartialRerenderingsCount() - before);
+    }
+    // Sweep: draw each page in order, until a full sweep triggers nothing.
+    for (int sweep = 0; sweep < 10; sweep++) {
+        lUInt32 before = doc->getPartialRerenderingsCount();
+        for (int p = 0; p < view.getPageCount(true); p++) {
+            view.goToPage(p, true);
+            view.Draw(buf, false);
+        }
+        if (doc->getPartialRerenderingsCount() == before)
+            return sweep;
+    }
+    return -1;
+}
+
+static void writeDiffImage(const PageRec & a, const PageRec & b, int w, int h, const std::string & path) {
+    std::string ra = readFile(a.raw_path), rb = readFile(b.raw_path);
+    size_t sz = (size_t)w * h * 4;
+    if (ra.size() != sz) ra.assign(sz, (char)0x80);
+    if (rb.size() != sz) rb.assign(sz, (char)0x80);
+    FILE * f = fopen(path.c_str(), "wb");
+    if (!f) return;
+    int gap = 8;
+    int W = w * 3 + gap * 2;
+    fprintf(f, "P6\n%d %d\n255\n", W, h);
+    std::vector<unsigned char> row(W * 3);
+    for (int y = 0; y < h; y++) {
+        std::fill(row.begin(), row.end(), 160);
+        for (int x = 0; x < w; x++) {
+            const lUInt32 pa = ((const lUInt32 *)ra.data())[y * w + x];
+            const lUInt32 pb = ((const lUInt32 *)rb.data())[y * w + x];
+            unsigned char * da = &row[x * 3];
+            unsigned char * db = &row[(w + gap + x) * 3];
+            unsigned char * dd = &row[(2 * (w + gap) + x) * 3];
+            da[0] = (pa >> 16) & 0xFF; da[1] = (pa >> 8) & 0xFF; da[2] = pa & 0xFF;
+            db[0] = (pb >> 16) & 0xFF; db[1] = (pb >> 8) & 0xFF; db[2] = pb & 0xFF;
+            if ((pa & 0xFFFFFF) == (pb & 0xFFFFFF)) {
+                unsigned char g = 255 - (255 - da[1]) / 4; // faint copy of the page
+                dd[0] = dd[1] = dd[2] = g;
+            } else {
+                dd[0] = 230; dd[1] = 0; dd[2] = 0;
+            }
+        }
+        fwrite(row.data(), 1, row.size(), f);
+    }
+    fclose(f);
+}
+
+static void listPages(const char * name, const std::vector<PageRec> & pages) {
+    printf("%s pages:\n", name);
+    for (size_t i = 0; i < pages.size(); i++) {
+        const PageRec & r = pages[i];
+        printf("  %4zu frag %3d.%-3d y=%-7d h=%-4d fn=%-8s %s .. %s\n", i, r.fragment, r.index_in_fragment,
+               r.y, r.h, r.footnotes.c_str(), r.start.c_str(), r.end.c_str());
+    }
+}
+
+// Compare page lists per fragment. Returns number of differing pages.
+static int comparePages(const char * name_a, const std::vector<PageRec> & A,
+                        const char * name_b, const std::vector<PageRec> & B,
+                        const Options & o, bool dump) {
+    std::map<int, std::vector<const PageRec *>> fa, fb;
+    for (auto & p : A) fa[p.fragment].push_back(&p);
+    for (auto & p : B) fb[p.fragment].push_back(&p);
+    std::map<int, bool> frag_ids;
+    for (auto & kv : fa) frag_ids[kv.first] = true;
+    for (auto & kv : fb) frag_ids[kv.first] = true;
+
+    int diff_pages = 0, reported = 0;
+    printf("  %-9s %8s %8s %10s %10s %10s\n", "fragment", name_a, name_b, "same-pix", "same-text", "same-fn");
+    for (auto & kv : frag_ids) {
+        int f = kv.first;
+        auto & va = fa[f];
+        auto & vb = fb[f];
+        int n = (int)std::max(va.size(), vb.size());
+        int same_pix = 0, same_text = 0, same_fn = 0;
+        for (int i = 0; i < n; i++) {
+            const PageRec * a = i < (int)va.size() ? va[i] : nullptr;
+            const PageRec * b = i < (int)vb.size() ? vb[i] : nullptr;
+            bool pix = a && b && a->hash == b->hash;
+            bool text = a && b && a->start == b->start && a->end == b->end;
+            bool fn = a && b && a->footnotes == b->footnotes;
+            same_pix += pix; same_text += text; same_fn += fn;
+            if (pix) continue;
+            diff_pages++;
+            if (reported < o.max_report) {
+                reported++;
+                printf("    DIFF fragment %d page %d:\n", f, i);
+                for (int k = 0; k < 2; k++) {
+                    const PageRec * r = k == 0 ? a : b;
+                    const char * nm = k == 0 ? name_a : name_b;
+                    if (!r) { printf("      %-8s (no such page)\n", nm); continue; }
+                    printf("      %-8s y=%d h=%d footnotes(count:height)=%s\n"
+                           "               %s\n            .. %s\n",
+                           nm, r->y, r->h, r->footnotes.c_str(), r->start.c_str(), r->end.c_str());
+                }
+                if (dump && a && b && !a->raw_path.empty() && !b->raw_path.empty()) {
+                    std::string path = o.dump_dir + "/diff_" + name_a + "_" + name_b +
+                        "_frag" + std::to_string(f) + "_page" + std::to_string(i) + ".ppm";
+                    writeDiffImage(*a, *b, o.width, o.height, path);
+                    printf("      image: %s  (%s | %s | differing pixels in red)\n", path.c_str(), name_a, name_b);
+                }
+            }
+        }
+        printf("  %-9d %8zu %8zu %10d %10d %10d%s\n", f, va.size(), vb.size(), same_pix, same_text, same_fn,
+               (same_pix == n) ? "" : "   <--");
+    }
+    return diff_pages;
+}
+
+int main(int argc, char ** argv) {
+    Options o;
+    if (!parseArgs(argc, argv, o)) {
+        usage();
+        return 2;
+    }
+    CRLog::setStdoutLogger();
+    CRLog::setLogLevel(o.verbose ? CRLog::LL_WARN : CRLog::LL_FATAL);
+
+    InitFontManager(lString8::empty_str);
+    for (auto & f : o.fonts) {
+        if (!fontMan->RegisterFont(lString8(f.c_str()))) {
+            fprintf(stderr, "cannot register font %s\n", f.c_str());
+            return 2;
+        }
+    }
+    std::string css = readFile(o.css_file);
+    if (css.empty()) {
+        fprintf(stderr, "cannot read stylesheet %s\n", o.css_file.c_str());
+        return 2;
+    }
+    if (o.no_chapter_breaks)
+        css += "\nDocFragment { page-break-before: auto !important; }\n";
+
+    makeDirs(o.cache_dir);
+    removeDirContents(o.cache_dir);
+    if (!ldomDocCache::init(Utf8ToUnicode(o.cache_dir.c_str()), 256 * 1024 * 1024)) {
+        fprintf(stderr, "cannot init cache dir %s\n", o.cache_dir.c_str());
+        return 2;
+    }
+    if (!o.dump_dir.empty()) {
+        makeDirs(o.dump_dir);
+        removeDirContents(o.dump_dir);
+    }
+
+    printf("book: %s\n", o.epub.c_str());
+    printf("page %dx%d margin %d, font %d -> %d, order %s%s%s\n", o.width, o.height, o.margin,
+           o.from_font, o.to_font, o.order.c_str(), o.no_chapter_breaks ? ", no chapter breaks" : "",
+           o.footnotes ? ", in-page footnotes on" : ", in-page footnotes off");
+
+    LVColorDrawBuf buf(o.width, o.height, 32);
+    std::vector<PageRec> partial, full, fresh;
+    int status = 0;
+    {
+        LVDocView view(32);
+        setupView(view, o, css, o.from_font);
+        if (!view.LoadDocument(o.epub.c_str())) {
+            fprintf(stderr, "cannot load %s\n", o.epub.c_str());
+            return 2;
+        }
+        view.checkRender();
+        view.swapToCache();
+        ldomDocument * doc = view.getDocument();
+        if (!doc->hasCacheFile()) {
+            fprintf(stderr, "no cache file was created: partial rerendering is not possible\n");
+            return 2;
+        }
+        if (!doc->enablePartialRerendering(true)) {
+            fprintf(stderr, "partial rerendering could not be enabled for this document\n");
+            return 2;
+        }
+        int frag_count = (int)docFragments(view).size();
+        printf("fragments: %d, pages at font %d: %d\n", frag_count, o.from_font, view.getPageCount(true));
+
+        view.setFontSize(o.to_font);
+        view.checkRender();
+        if (!doc->isRerenderingDelayed()) {
+            fprintf(stderr, "font change did not result in a delayed (partial) rerendering\n");
+            return 2;
+        }
+        int sweeps = visitAll(view, buf, o);
+        printf("partial rerenderings: %u (extra sweeps needed: %d)\n",
+               doc->getPartialRerenderingsCount(), sweeps);
+        if (sweeps < 0) {
+            fprintf(stderr, "partial rerendering did not stabilise\n");
+            return 2;
+        }
+        if (!capturePages(view, buf, partial, o, "partial")) {
+            fprintf(stderr, "drawing pages after the visit caused more partial rerenderings\n");
+            return 2;
+        }
+
+        // Reference: full rerendering of the same document, same settings.
+        if (doc->enablePartialRerendering(false))
+            view.requestRender();
+        view.checkRender();
+        if (!capturePages(view, buf, full, o, "full")) {
+            fprintf(stderr, "partial rerenderings happened after disabling them\n");
+            return 2;
+        }
+    }
+    int fn_pages = 0;
+    for (auto & p : full) fn_pages += p.footnotes[0] != '0';
+    printf("pages: partial %zu, full %zu (full: %d page(s) with in-page footnotes)\n\n",
+           partial.size(), full.size(), fn_pages);
+
+    if (o.list_pages) {
+        listPages("partial", partial);
+        listPages("full", full);
+    }
+    printf("partial rerendering vs full rerendering:\n");
+    int diffs = comparePages("partial", partial, "full", full, o, !o.dump_dir.empty());
+    printf("  => %d differing page(s)\n\n", diffs);
+    if (diffs) status = 1;
+
+    if (o.fresh_reference) {
+        ldomDocCache::clear();
+        LVDocView view(32);
+        setupView(view, o, css, o.to_font);
+        if (!view.LoadDocument(o.epub.c_str())) {
+            fprintf(stderr, "cannot load %s\n", o.epub.c_str());
+            return 2;
+        }
+        view.checkRender();
+        capturePages(view, buf, fresh, o, "fresh");
+        printf("reference check: full rerendering vs fresh load at font %d:\n", o.to_font);
+        int d = comparePages("full", full, "fresh", fresh, o, !o.dump_dir.empty());
+        printf("  => %d differing page(s)%s\n\n", d, d ? "  (reference is not stable!)" : "");
+        if (d) status = 1;
+    }
+
+    if (!o.dump_dir.empty()) {
+        // Keep only the diff images.
+        DIR * d = opendir(o.dump_dir.c_str());
+        if (d) {
+            while (struct dirent * e = readdir(d)) {
+                size_t l = strlen(e->d_name);
+                if (l > 4 && !strcmp(e->d_name + l - 4, ".raw"))
+                    unlink((o.dump_dir + "/" + e->d_name).c_str());
+            }
+            closedir(d);
+        }
+    }
+    printf("RESULT: %s\n", status == 0 ? "identical" : "DIFFERENCES FOUND");
+    return status;
+}
