@@ -2212,13 +2212,23 @@ void LVDocView::drawPageTo(LVDrawBuf * drawbuf, LVRendPageInfo & page,
 				clip.bottom = fy + fheight;
 				// We keep the original clip.left/right unchanged
 				drawbuf->SetClipRect(&clip);
-				DrawDocument(*drawbuf, m_doc->getRootNode(),
+				ldomNode * fnode = m_doc->getRootNode();
+				int fdoc_x = 0;
+				int fdoc_y = -fstart;
+				if ( page.footnotes[fn].node ) {
+					// Footnote located in another DocFragment, possibly laid out on its own
+					if ( !m_doc->getFootNoteDrawPosition(page.footnotes[fn].node, fstart, fnode, fdoc_x, fdoc_y) ) {
+						fy += fheight;
+						continue;
+					}
+				}
+				DrawDocument(*drawbuf, fnode,
 						pageRect->left + m_pageMargins.left, // x0
 						fy,                                  // y0
 						pageRect->width() - m_pageMargins.left - m_pageMargins.right, // dx
 						fheight,  // dy
-						0,        // doc_x
-						-fstart,  // doc_y
+						fdoc_x,   // doc_x
+						fdoc_y,   // doc_y
 						m_dy,     // page_height
 						&m_markRanges);
 				fy += fheight;
