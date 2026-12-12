@@ -3972,6 +3972,8 @@ ldomDocument::ldomDocument()
 , _partial_first_render(false)
 , _partial_rerenderings_count(0)
 , _partial_rerendering_fake_node_style_hash(0)
+, _partial_rendering_id(0)
+, _partial_rendering_id_counter(0)
 , _rendered_fragments(16)
 , _doc_pages(NULL)
 , _partial_footnotes(64)
@@ -4028,6 +4030,8 @@ ldomDocument::ldomDocument( ldomDocument & doc )
 , _partial_first_render(false)
 , _partial_rerenderings_count(0)
 , _partial_rerendering_fake_node_style_hash(0)
+, _partial_rendering_id(0)
+, _partial_rendering_id_counter(0)
 , _rendered_fragments(16)
 , _doc_pages(NULL)
 , _partial_footnotes(64)
@@ -5419,14 +5423,14 @@ bool ldomDocument::enablePartialRerendering( bool enable ) {
         // and the initial full rendering infos.
         _partial_rerendering_fake_node_style_hash = _nodeStyleHash;
         // Assume a full rendering has been done and no rerendering is needed at this point: update
-        // hashes and compute our reference _doc_rendering_hash for things already rendered:
+        // hashes and get a new _partial_rendering_id for things already rendered:
         updateRenderContext();
-        // Set all _rendered_fragments hash to be our current full rendering hash
+        // Mark all DocFragments as rendered for the current (full) rendering
         ldomNode * node = getRootNode()->getChildNode(0);
         int nb_docfragments = node->getChildCount();
         for (int idx = 0; idx < nb_docfragments; idx++) {
             ldomNode * docfragment = node->getChildNode(idx);
-            _rendered_fragments.set(docfragment->getDataIndex(), _doc_rendering_hash);
+            _rendered_fragments.set(docfragment->getDataIndex(), _partial_rendering_id);
                 // (We use the node DataIndex and not idx, in case we later are able
                 // to use other kind of fragments, possibly not siblings.)
         }
@@ -5567,7 +5571,7 @@ void ldomDocument::savePartialFootNotes( LVRendPageContext & context, ldomNode *
             _partial_footnotes.set( p->key, pfn );
         }
         pfn->node_index = fnode->getDataIndex();
-        pfn->rendering_hash = _doc_rendering_hash;
+        pfn->rendering_id = _partial_rendering_id;
         pfn->starts.clear();
         pfn->heights.clear();
         pfn->flags.clear();
@@ -5587,7 +5591,7 @@ void ldomDocument::addPartialFootNotes( LVRendPageContext & context, ldomNode * 
     context.getEmptyFootNoteIds( ids );
     for ( int i=0; i < ids.length(); i++ ) {
         PartialFootNote * pfn = _partial_footnotes.get( ids[i] );
-        if ( !pfn || pfn->rendering_hash != _doc_rendering_hash )
+        if ( !pfn || pfn->rendering_id != _partial_rendering_id )
             continue;
         ldomNode * fnode = getTinyNode( pfn->node_index );
         if ( !fnode || getDocFragmentOf( fnode ) == fragment )
@@ -5667,7 +5671,7 @@ bool ldomDocument::layoutFootNoteStandalone( ldomNode * fnode, ldomNode * fragme
     renderBlockElement( context, fnode, 0, 0, width, _partial_rerendering_usable_left_overflow, _partial_rerendering_usable_right_overflow );
     _renderedBlockCache.clear();
     savePartialFootNotes( context, fnode->getParentNode() );
-    _standalone_footnotes.set( fnode->getDataIndex(), StandaloneFootNote( x, _doc_rendering_hash ) );
+    _standalone_footnotes.set( fnode->getDataIndex(), StandaloneFootNote( x, _partial_rendering_id ) );
     return true;
 }
 
@@ -5686,7 +5690,7 @@ void ldomDocument::prepareLinkedFootNotes( ldomNode * fragment ) {
         ldomNode * target_frag = target ? getDocFragmentOf( target ) : NULL;
         if ( !target_frag || target_frag == fragment || frags.indexOf(target_frag) >= 0 )
             return;
-        if ( _rendered_fragments.get(target_frag->getDataIndex()) == _doc_rendering_hash )
+        if ( _rendered_fragments.get(target_frag->getDataIndex()) == _partial_rendering_id )
             return; // already rerendered: its footnotes have been saved
         ldomNode * fnode = getFootNoteNodeOf( target, target_frag );
         if ( !fnode || fnodes.indexOf(fnode) >= 0 )
@@ -5721,7 +5725,7 @@ bool ldomDocument::getFootNoteDrawPosition( lUInt32 node_index, int start, ldomN
         return false;
     ldomNode * frag = getDocFragmentOf( fnode );
     StandaloneFootNote sa;
-    if ( frag && _rendered_fragments.get(frag->getDataIndex()) != _doc_rendering_hash
+    if ( frag && _rendered_fragments.get(frag->getDataIndex()) != _partial_rendering_id
                && _standalone_footnotes.get( node_index, sa ) ) {
         // Its DocFragment has not been rerendered: draw the node laid out on its own
         RenderRectAccessor fmt( fnode );
@@ -5740,12 +5744,12 @@ bool ldomDocument::getFootNoteDrawPosition( lUInt32 node_index, int start, ldomN
 }
 
 bool ldomDocument::partialRender( ldomNode * node ) {
-    // printf("partialRender %x? %x != %x)\n", node->getDataIndex(), _rendered_fragments.get(node->getDataIndex()), _doc_rendering_hash);
-    if ( _rendered_fragments.get(node->getDataIndex()) == _doc_rendering_hash ) {
-        // Already partially rendered for the current _doc_rendering_hash
+    // printf("partialRender %x? %x != %x)\n", node->getDataIndex(), _rendered_fragments.get(node->getDataIndex()), _partial_rendering_id);
+    if ( _rendered_fragments.get(node->getDataIndex()) == _partial_rendering_id ) {
+        // Already partially rendered for the current rendering
         return false;
     }
-    _rendered_fragments.set(node->getDataIndex(), _doc_rendering_hash);
+    _rendered_fragments.set(node->getDataIndex(), _partial_rendering_id);
 
     // Have the DocFragments holding in-page footnotes linked from this one rerendered
     // first, so we can show these footnotes in our pages.
@@ -5851,8 +5855,8 @@ bool ldomDocument::partialRender( ldomNode * node ) {
     if ( node->getNodeIndex() > 0 ) {
         ldomNode * prev = frag_parent->getChildNode( node->getNodeIndex() - 1 );
         FragmentFootNotes * pff = _fragment_footnotes.get( prev->getDataIndex() );
-        if ( pff && pff->rendering_hash == _doc_rendering_hash && pff->leftover.length() > 0
-                 && _rendered_fragments.get(prev->getDataIndex()) == _doc_rendering_hash ) {
+        if ( pff && pff->rendering_id == _partial_rendering_id && pff->leftover.length() > 0
+                 && _rendered_fragments.get(prev->getDataIndex()) == _partial_rendering_id ) {
             lvRect prev_rc;
             prev->getAbsRect( prev_rc );
             LVArray<LVPageFootNoteInfo> carried;
@@ -5874,7 +5878,7 @@ bool ldomDocument::partialRender( ldomNode * node ) {
             ff = new FragmentFootNotes();
             _fragment_footnotes.set( node->getDataIndex(), ff );
         }
-        ff->rendering_hash = _doc_rendering_hash;
+        ff->rendering_id = _partial_rendering_id;
         ff->carried_signature = carried_signature;
         ff->leftover.clear();
         const LVArray<LVPageFootNoteInfo> & leftover = context.getLeftoverFootNotes();
@@ -5888,9 +5892,9 @@ bool ldomDocument::partialRender( ldomNode * node ) {
             // If the next DocFragment has been rendered for the current rendering,
             // but with other carried footnotes than ours, have it rerendered when drawn
             ldomNode * next = frag_parent->getChildNode( node->getNodeIndex() + 1 );
-            if ( _rendered_fragments.get(next->getDataIndex()) == _doc_rendering_hash ) {
+            if ( _rendered_fragments.get(next->getDataIndex()) == _partial_rendering_id ) {
                 FragmentFootNotes * nff = _fragment_footnotes.get( next->getDataIndex() );
-                lUInt32 next_carried = (nff && nff->rendering_hash == _doc_rendering_hash) ? nff->carried_signature : 0;
+                lUInt32 next_carried = (nff && nff->rendering_id == _partial_rendering_id) ? nff->carried_signature : 0;
                 if ( next_carried != footNotesSignature( ff->leftover ) )
                     _rendered_fragments.set( next->getDataIndex(), 0 );
             }
@@ -5980,7 +5984,7 @@ bool ldomDocument::partialRender( ldomNode * node ) {
 // are all considered not rendered for the current rendering, and DrawDocument() will
 // have each one partially rendered (replacing its placeholder pages) when drawn.
 void ldomDocument::renderPartialFirst( LVRendPageList * pages, int y0, int width ) {
-    updateRenderContext(); // compute _doc_rendering_hash
+    updateRenderContext(); // new _partial_rendering_id
     _partial_rerendering_fake_node_style_hash = _nodeStyleHash;
     if ( _nodeDisplayStyleHashInitial == NODE_DISPLAY_STYLE_HASH_UNINITIALIZED ) {
         // As done after a first full rendering
@@ -18810,6 +18814,7 @@ bool ldomDocument::openFromCache( CacheLoadingCallback * formatCallback, LVDocVi
     }
     _toc_from_cache_valid = true;
     _doc_rendering_hash = _hdr.getRenderingHash();
+    newPartialRenderingId();
     // Use cached node_displaystyle_hash as _nodeDisplayStyleHashInitial, as it
     // should be in sync with the DOM stored in the cache
     _nodeDisplayStyleHashInitial = _hdr.node_displaystyle_hash;
@@ -20131,6 +20136,7 @@ void ldomDocument::updateRenderContext()
     CRLog::info("Updating render properties: styleHash=%x, stylesheetHash=%x, docflags=%x, width=%x, height=%x, nodeDisplayStyleHash=%x",
                 _hdr.render_style_hash, _hdr.stylesheet_hash, _hdr.render_docflags, _hdr.render_dx, _hdr.render_dy, _hdr.node_displaystyle_hash);
     _doc_rendering_hash = _hdr.getRenderingHash();
+    newPartialRenderingId();
 }
 
 /// check document formatting parameters before render - whether we need to reformat; returns false if render is necessary

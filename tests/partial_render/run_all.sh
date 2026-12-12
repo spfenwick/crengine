@@ -60,6 +60,8 @@ SCENARIOS=(
     "margins --block-flags 0x03375131"
     "margins --first-open --block-flags 0x03375131"
     "basic --first-open --block-flags 0x03375131"
+    "footnotes-separate --first-open --from-page 800x600 --page 600x800 --start 1 --visit last --toggle 3 --peek 1"
+    "fn-multiref-separate --from-page 800x600 --page 600x800 --visit last --toggle 3 --peek 1"
 )
 
 failed=0

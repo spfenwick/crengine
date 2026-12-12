@@ -113,6 +113,17 @@ DocFragments, rendered at different times.
   full rendering), or keeps them as leftovers to carry. If the next
   DocFragment was rendered with other carried footnotes, it is rendered again
   when drawn.
+- Going back to earlier settings (ie. rotating the screen back) gives the same
+  rendering hash again, which partial rerendering used to tell what is
+  rendered for the current settings. A notes DocFragment rendered whole at
+  some page size kept that mark after its footnotes were laid out on their
+  own at another size, which overwrote their saved lines and changed their
+  node's layout: back at the first size, chapters were rendered with none of
+  these footnotes. Partial rerendering now uses its own rendering id
+  (`_partial_rendering_id`), taken anew each time the rendering context is
+  updated and never reused, for what is rendered and saved;
+  `_doc_rendering_hash` (seen by frontends and the cache file) is unchanged.
+  DocFragments rendered at earlier settings are rendered again when drawn.
 
 ### Other layout fixes
 
