@@ -66,7 +66,26 @@ file is visited last, so this also checks pages whose footnotes were laid out
 on their own (the notes file not yet rerendered) against their final state.
 
 `--help` lists the other options (page size, margins, font sizes, visit order, `--no-chapter-breaks`,
-`--no-footnotes`).
+`--no-footnotes`, `--prop NAME=VALUE` to set any document property).
+
+## Page size changes and going back
+
+With `--from-page WxH`, the book is first rendered at that page size, and the
+change is then (also) a resize to `--page`, like a screen rotation: give the
+same `--from-font` and `--to-font` for a resize only. `--start FRAG` draws that
+fragment (0-based) before the change.
+
+`--peek FRAG` (or `--peek-xp XPOINTER`) replaces the comparison: after the
+change, it goes to that position, draws it and prints the pages around it. With
+`--toggle N` (and `--from-page`), the page size is then switched back and forth
+N times, peeking after each switch, and the pages around the position must be
+the same (start, height, footnotes) as two switches before, when the page size
+was the same. `--visit FRAG` (or `last`) draws another fragment after the first
+change, before peeking: with a `-separate` book and `--visit last`, the notes
+file is then rendered whole, and the footnotes of the peeked chapter laid out
+on their own after the next switch. This catches state from an earlier
+rendering being taken as current when going back to the same settings, which
+give the same rendering hash.
 
 ## First open
 

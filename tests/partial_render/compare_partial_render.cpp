@@ -38,6 +38,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static const int VISIT_LAST = -2; // --visit last
+
 struct Options {
     std::string epub;
     std::string css_file;
@@ -45,6 +47,8 @@ struct Options {
     std::string face;
     int width = 600;
     int height = 800;
+    int from_width = 0;  // when set, initial page size (the change is then also a resize)
+    int from_height = 0;
     int margin = 20;
     int from_font = 22;
     int to_font = 28;
@@ -64,6 +68,12 @@ struct Options {
     int repeat = 3;
     bool first_open = false; // partial rendering at first open, instead of after a font change
     std::vector<std::string> extra_css; // stylesheets appended to the main one
+    std::vector<std::pair<std::string, std::string>> props; // extra document properties
+    int start = -1;         // when set, fragment drawn before the change
+    int peek = -1;
+    std::string peek_xp;    // instead of a fragment, peek at this xpointer
+    int toggle = 0;
+    int visit = -1;         // with --peek: after the first change, first draw this fragment (or VISIT_LAST)         // with --peek: then toggle the page size back and forth N times          // when set, only visit this fragment, list nearby pages and stop
 };
 
 // A page as drawn while visiting fragments, before the final capture
@@ -94,6 +104,9 @@ static void usage() {
         "  --font FILE           register a font file (repeatable)            [required]\n"
         "  --face NAME           default font face name\n"
         "  --page WxH            page size in pixels (default 600x800)\n"
+        "  --from-page WxH       initial page size: the change is then also a resize to\n"
+        "                        --page (eg. a screen rotation); use the same --from-font\n"
+        "                        and --to-font for a resize only\n"
         "  --margin N            page margins in pixels (default 20)\n"
         "  --from-font N         initial font size (default 22)\n"
         "  --to-font N           font size after the change (default 28)\n"
@@ -105,6 +118,9 @@ static void usage() {
         "  --dump-dir DIR        write PPM images (partial | full | diff) of differing pages\n"
         "  --max-report N        list at most N differing pages (default 20)\n"
         "  --extra-css FILE      append a stylesheet to the main one (repeatable)\n"
+        "  --prop NAME=VALUE     set a document property (repeatable), eg.\n"
+        "                        crengine.render.dpi=300 or\n"
+        "                        crengine.doc.embedded.styles.enabled=0\n"
         "  --legacy              use legacy (non enhanced) block rendering\n"
         "  --block-flags N       block rendering flags (eg. 0x03375131, KOReader's \"book\" mode)\n"
         "  --time-first-page     instead of comparing, time the first page drawn after the\n"
@@ -117,6 +133,18 @@ static void usage() {
         "                        partial rerendering after a font change; with --to-font,\n"
         "                        then draw the first page and change the font size\n"
         "  --list-pages          print the page lists of each rendering\n"
+        "  --peek-xp XPOINTER    like --peek, at this xpointer\n"
+        "  --visit FRAG          with --peek/--peek-xp: after the first change, draw\n"
+        "                        fragment FRAG (or 'last') before peeking\n"
+        "  --toggle N            with --peek/--peek-xp and --from-page: then switch the page\n"
+        "                        size back and forth N times, peeking after each switch;\n"
+        "                        the pages around the peeked position must then be the same\n"
+        "                        (start, height, footnotes) as two switches before\n"
+        "  --start FRAG          before the change, go to fragment FRAG (0-based) and draw\n"
+        "                        it (with --first-open: instead of the first page)\n"
+        "  --peek FRAG           after the change, only go to fragment FRAG (0-based) and\n"
+        "                        draw it, print the page list around it (pages are not\n"
+        "                        drawn), write the drawn page to the --dump-dir, and stop\n"
         "  -v                    verbose\n");
 }
 
@@ -137,6 +165,9 @@ static bool parseArgs(int argc, char ** argv, Options & o) {
         else if (a == "--page") {
             if (sscanf(next("--page"), "%dx%d", &o.width, &o.height) != 2) return false;
         }
+        else if (a == "--from-page") {
+            if (sscanf(next("--from-page"), "%dx%d", &o.from_width, &o.from_height) != 2) return false;
+        }
         else if (a == "--margin") o.margin = atoi(next("--margin"));
         else if (a == "--from-font") o.from_font = atoi(next("--from-font"));
         else if (a == "--to-font") { o.to_font = atoi(next("--to-font")); to_font_set = true; }
@@ -155,12 +186,30 @@ static bool parseArgs(int argc, char ** argv, Options & o) {
         else if (a == "--chapters") o.chapters = next("--chapters");
         else if (a == "--repeat") o.repeat = atoi(next("--repeat"));
         else if (a == "--first-open") o.first_open = true;
+        else if (a == "--peek") o.peek = atoi(next("--peek"));
+        else if (a == "--peek-xp") o.peek_xp = next("--peek-xp");
+        else if (a == "--visit") {
+            const char * v = next("--visit");
+            o.visit = strcmp(v, "last") == 0 ? VISIT_LAST : atoi(v);
+        }
+        else if (a == "--toggle") o.toggle = atoi(next("--toggle"));
+        else if (a == "--start") o.start = atoi(next("--start"));
         else if (a == "--extra-css") o.extra_css.push_back(next("--extra-css"));
+        else if (a == "--prop") {
+            std::string kv = next("--prop");
+            size_t eq = kv.find('=');
+            if (eq == std::string::npos) return false;
+            o.props.push_back({kv.substr(0, eq), kv.substr(eq + 1)});
+        }
         else if (!a.empty() && a[0] == '-') { fprintf(stderr, "unknown option %s\n", a.c_str()); return false; }
         else o.epub = a;
     }
     if (o.first_open && !to_font_set)
         o.to_font = o.from_font;
+    if (o.from_width > 0 && o.time_first_page) {
+        fprintf(stderr, "--from-page is not supported with --time-first-page\n");
+        return false;
+    }
     if (o.order != "sequential" && o.order != "reverse" && o.order != "shuffle") return false;
     return !o.epub.empty() && !o.css_file.empty() && !o.fonts.empty();
 }
@@ -223,16 +272,22 @@ static void writeRaw(LVColorDrawBuf & buf, const std::string & path) {
     fclose(f);
 }
 
-static void setupView(LVDocView & view, const Options & o, const std::string & css, int font_size) {
+static void setupView(LVDocView & view, const Options & o, const std::string & css, int font_size,
+                      bool initial_size = false) {
     view.setViewMode(DVM_PAGES, 1);
     view.setShowCover(false);
     view.setPageHeaderInfo(0);
-    view.Resize(o.width, o.height);
+    if (initial_size && o.from_width > 0)
+        view.Resize(o.from_width, o.from_height);
+    else
+        view.Resize(o.width, o.height);
     view.setPageMargins(lvRect(o.margin, o.margin, o.margin, o.margin));
     CRPropRef props = LVCreatePropsContainer();
     props->setBool(PROP_FOOTNOTES, o.footnotes);
     props->setInt(PROP_RENDER_BLOCK_RENDERING_FLAGS, o.legacy ? 0
                     : o.block_flags >= 0 ? (int)o.block_flags : DEF_RENDER_BLOCK_RENDERING_FLAGS);
+    for (auto & kv : o.props)
+        props->setString(kv.first.c_str(), lString32(kv.second.c_str()));
     view.propsApply(props);
     view.setStyleSheet(lString8(css.c_str()));
     if (!o.face.empty())
@@ -766,12 +821,13 @@ int main(int argc, char ** argv) {
     int first_draw_diffs = 0;
     {
         LVDocView view(32);
-        setupView(view, o, css, o.from_font);
+        setupView(view, o, css, o.from_font, true);
         if (!view.LoadDocument(o.epub.c_str())) {
             fprintf(stderr, "cannot load %s\n", o.epub.c_str());
             return 2;
         }
         ldomDocument * doc = view.getDocument();
+        bool resize = o.from_width > 0 && (o.from_width != o.width || o.from_height != o.height);
         if (o.first_open) {
             // Enable partial rerendering before the first rendering
             if (!doc->enablePartialRerendering(true)) {
@@ -785,10 +841,23 @@ int main(int argc, char ** argv) {
             }
             int frag_count = (int)docFragments(view).size();
             printf("fragments: %d, estimated pages at first open: %d\n", frag_count, view.getPageCount(true));
-            if (o.to_font != o.from_font) {
-                // Draw the first page, then change the font size
-                buf.Clear(0xFFFFFF);
-                view.Draw(buf, false);
+            if (o.to_font != o.from_font || resize) {
+                // Draw the first page, then change the font size and/or the page size
+                LVColorDrawBuf ibuf(o.from_width > 0 ? o.from_width : o.width,
+                                    o.from_height > 0 ? o.from_height : o.height, 32);
+                if (o.start >= 0) {
+                    std::vector<ldomNode *> frags = docFragments(view);
+                    if (o.start < (int)frags.size()) {
+                        ldomXPointer sxp(frags[o.start], 0);
+                        view.goToBookmark(sxp);
+                    }
+                }
+                ibuf.Clear(0xFFFFFF);
+                view.Draw(ibuf, false);
+                printf("drawn before the change: page %d, %u partial rendering(s)\n",
+                       view.getCurPage(true), doc->getPartialRerenderingsCount());
+                if (resize)
+                    view.Resize(o.width, o.height);
                 view.setFontSize(o.to_font);
                 view.checkRender();
             }
@@ -807,12 +876,105 @@ int main(int argc, char ** argv) {
             int frag_count = (int)docFragments(view).size();
             printf("fragments: %d, pages at font %d: %d\n", frag_count, o.from_font, view.getPageCount(true));
 
+            if (resize) {
+                printf("resize: %dx%d -> %dx%d\n", o.from_width, o.from_height, o.width, o.height);
+                view.Resize(o.width, o.height);
+            }
             view.setFontSize(o.to_font);
             view.checkRender();
             if (!doc->isRerenderingDelayed()) {
-                fprintf(stderr, "font change did not result in a delayed (partial) rerendering\n");
+                fprintf(stderr, "font/page size change did not result in a delayed (partial) rerendering\n");
                 return 2;
             }
+        }
+        if (o.peek >= 0 || !o.peek_xp.empty()) {
+            ldomXPointer xp;
+            if (!o.peek_xp.empty()) {
+                xp = doc->createXPointer(lString32(o.peek_xp.c_str()));
+                if (xp.isNull()) {
+                    fprintf(stderr, "invalid xpointer %s\n", o.peek_xp.c_str());
+                    return 2;
+                }
+            }
+            else {
+                std::vector<ldomNode *> frags = docFragments(view);
+                if (o.peek >= (int)frags.size()) {
+                    fprintf(stderr, "no fragment %d\n", o.peek);
+                    return 2;
+                }
+                xp = ldomXPointer(frags[o.peek], 0);
+            }
+            std::vector<std::string> peek_sigs; // pages around the peeked position, per peek
+            int peek_diffs = 0;
+            for (int t = 0; t <= o.toggle; t++) {
+                bool at_from = (t % 2) == 1; // after the first change we are at --page
+                int w = at_from && o.from_width > 0 ? o.from_width : o.width;
+                int h = at_from && o.from_width > 0 ? o.from_height : o.height;
+                if (t > 0) {
+                    view.Resize(w, h);
+                    view.checkRender();
+                }
+                LVColorDrawBuf pbuf(w, h, 32);
+                if (t == 0 && o.visit != -1) {
+                    std::vector<ldomNode *> frags = docFragments(view);
+                    int vi = o.visit == VISIT_LAST ? (int)frags.size() - 1 : o.visit;
+                    if (vi >= 0 && vi < (int)frags.size()) {
+                        view.goToBookmark(ldomXPointer(frags[vi], 0));
+                        pbuf.Clear(0xFFFFFF);
+                        view.Draw(pbuf, false);
+                        printf("visited fragment %d: %u partial rerendering(s)\n", vi, doc->getPartialRerenderingsCount());
+                    }
+                }
+                view.goToBookmark(xp);
+                pbuf.Clear(0xFFFFFF);
+                view.Draw(pbuf, false);
+                int cur = view.getCurPage(true);
+                printf("peek %d (%dx%d): drawn as page %d, %u partial rerendering(s), delayed %d, hash %u\n", t, w, h,
+                       cur, doc->getPartialRerenderingsCount(), (int)doc->isRerenderingDelayed(), (unsigned)view.getDocumentRenderingHash(false));
+                if (!o.dump_dir.empty()) {
+                    std::string path = o.dump_dir + "/peek" + std::to_string(t) + "_" + std::to_string(cur) + ".ppm";
+                    FILE * f = fopen(path.c_str(), "wb");
+                    if (f) {
+                        fprintf(f, "P6\n%d %d\n255\n", pbuf.GetWidth(), pbuf.GetHeight());
+                        for (int y = 0; y < pbuf.GetHeight(); y++) {
+                            lUInt32 * row = (lUInt32 *)pbuf.GetScanLine(y);
+                            for (int x = 0; x < pbuf.GetWidth(); x++) {
+                                unsigned char px[3] = { (unsigned char)(row[x] >> 16), (unsigned char)(row[x] >> 8), (unsigned char)row[x] };
+                                fwrite(px, 1, 3, f);
+                            }
+                        }
+                        fclose(f);
+                    }
+                }
+                LVRendPageList * pl = view.getPageList();
+                std::string sig;
+                for (int p = std::max(0, cur - 4); p < std::min(pl->length(), cur + 4); p++) {
+                    LVRendPageInfo * pi = (*pl)[p];
+                    std::string fns;
+                    for (int i = 0; i < pi->footnotes.length(); i++)
+                        fns += " " + std::to_string(pi->footnotes[i].start) + "+" + std::to_string(pi->footnotes[i].height)
+                             + (pi->footnotes[i].node ? "(node)" : "");
+                    LVRef<ldomXRange> range = view.getPageDocumentRange(p);
+                    std::string st = range.isNull() ? "" : UnicodeToUtf8(range->getStart().toString()).c_str();
+                    std::string en = range.isNull() ? "" : UnicodeToUtf8(range->getEnd().toString()).c_str();
+                    if (o.verbose || o.toggle == 0)
+                        printf("  %s%4d y=%-7d h=%-4d flow=%d fn=%d:%s  %s .. %s\n", p == cur ? ">" : " ", p,
+                               pi->start, pi->height, pi->flow, pi->footnotes.length(), fns.c_str(), st.c_str(), en.c_str());
+                    // y may change with the rendering of other fragments: not part of the signature
+                    sig += st + " h=" + std::to_string(pi->height) + " fn=" + fns + "\n";
+                }
+                peek_sigs.push_back(sig);
+                if (t >= 2 && peek_sigs[t] != peek_sigs[t - 2]) {
+                    peek_diffs++;
+                    printf("  DIFF: pages around the peeked position differ from peek %d (same page size):\n"
+                           "  peek %d:\n%s  peek %d:\n%s", t - 2, t - 2, peek_sigs[t - 2].c_str(), t, sig.c_str());
+                }
+            }
+            if (o.toggle >= 2) {
+                printf("  => %d differing peek(s)\n", peek_diffs);
+                printf("RESULT: %s\n", peek_diffs ? "DIFFERENCES FOUND" : "identical");
+            }
+            return peek_diffs ? 1 : 0;
         }
         std::vector<DrawRec> draws;
         int sweeps = visitAll(view, buf, o, draws);
