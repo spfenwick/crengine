@@ -3158,6 +3158,7 @@ void LVDocView::Render(int dx, int dy, LVRendPageList * pages) {
 				m_swapDone = true;
 			}
 		}
+		bool was_rendered = m_doc->isRendered();
 		//CRLog::trace("calling render() for document %08X font=%08X", (unsigned int)m_doc, (unsigned int)m_font.get() );
 		bool did_rerender = m_doc->render(pages, isDocumentOpened() ? m_callback : NULL, dx, dy,
 					m_showCover, m_showCover ? dy + m_pageMargins.bottom * 4 : 0,
@@ -3186,10 +3187,12 @@ void LVDocView::Render(int dx, int dy, LVRendPageList * pages) {
 			m_section_bounds_valid = false;
 			fontMan->gc();
 		}
-		if ( m_doc->isPartialFirstRender() && m_swapDone ) {
-			// Partial first rendering (placeholders only): save the DOM to the cache file
-			// now (with an invalid rendering hash), as it won't be when closing (see
-			// ldomDocument::updateMap()).
+		if ( !was_rendered && m_doc->isPartialFirstRender() && m_swapDone ) {
+			// Partial first rendering (placeholders only) just done: save the DOM to the
+			// cache file now (with an invalid rendering hash), as it won't be when closing
+			// (see ldomDocument::updateMap()). Only this once: later calls (ie. when a
+			// DocFragment gets partially rendered) would cost time, and could overwrite
+			// a cache file saved meanwhile by a full rendering done in a forked process.
 			CRTimerUtil infinite;
 			swapToCache(infinite);
 		}
