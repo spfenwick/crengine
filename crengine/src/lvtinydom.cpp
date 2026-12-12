@@ -7375,7 +7375,7 @@ ldomNode * ldomNode::getCloneNodeSource() const {
 #endif
 }
 
-void ldomNode::ensureFirstLine() {
+bool ldomNode::ensureFirstLine( bool can_create ) {
 #if BUILD_LITE!=1
     // This method handles ::first-line pseudo element creation by cloning
     // the paragraph's inner DOM subtree into the pseudoElem[FirstLine].
@@ -7385,15 +7385,10 @@ void ldomNode::ensureFirstLine() {
     // Called at the end of initNodeRendMethod() for erm_final nodes with
     // attr_HasFirstLine, so all boxing (inlineBox, autoBox, etc.) is already
     // done and children have their final rendMethods.
-        // Note (but a bit uncertain about this): as this is called at initRendMethod() time,
-        // in case of a re-rendering where it happens after the full DOM is styled (unlike
-        // in the initial DOM building), we may have set HasFirstLine, which will cause
-        // the pseudoElem[FirstLine] to be created below, but its initNodeStyle() won't
-        // meet the publisher stylesheets, but only the user-agent stylesheet: if we are
-        // unmasking ::first-line (ie. removing "::first-line {display: none}" from style
-        // tweaks), we may not meet the original publisher styles, so we won't see
-        // them immediately. But as an element was added, the style display hash will change,
-        // and we will be proposed to reload the document, which should make things right.
+    // Styling what we create needs the publisher stylesheets. They are there when building
+    // the DOM, but no longer when re-rendering, where initNodeRendMethod() is called after
+    // the full DOM is styled: it then uses can_create=false, and we'll be called again by
+    // createDelayedFirstLines(), which applies these stylesheets.
 
     // Check if we already have a FirstLine pseudoElem child
     // Use getUnboxedFirstChild to find it even if it's been boxed (e.g., in an inlineBox)
@@ -7402,6 +7397,8 @@ void ldomNode::ensureFirstLine() {
         firstLineElem = NULL; // Found a pseudoElem, but not FirstLine (e.g., ::before)
     }
     if ( !firstLineElem ) {
+        if ( !can_create )
+            return false;
         // Create the FirstLine pseudo element as the first child of this element.
         firstLineElem = insertChildElement( 0, LXML_NS_NONE, el_pseudoElem );
         firstLineElem->setAttributeValue(LXML_NS_NONE, attr_FirstLine, U"");
@@ -7411,7 +7408,7 @@ void ldomNode::ensureFirstLine() {
     if ( firstLineElem->getStyle()->display == css_d_none ) {
         firstLineElem->setRendMethod(erm_invisible);
         // Don't create cloneNodes
-        return;
+        return true;
     }
 
     // Clone children if the pseudoElem has no cloneNodes yet.
@@ -7419,6 +7416,8 @@ void ldomNode::ensureFirstLine() {
     // our original cloneNode, but as a new element has been added, we will
     // get proposed to reload the document, which should make things right.
     if ( firstLineElem->getChildCount() == 0 ) {
+        if ( !can_create )
+            return false;
         // Clone all children of this element into firstLineElem
         // Skip the first child (i=1) since it's the firstLineElem itself (possibly boxed)
         for ( int i = 1; i < (int)getChildCount(); i++ ) {
@@ -7434,6 +7433,7 @@ void ldomNode::ensureFirstLine() {
     // the originals have their final rendMethods.
     copyRendMethodFromSources(firstLineElem);
 #endif
+    return true;
 }
 
 
@@ -9609,7 +9609,9 @@ void ldomNode::initNodeRendMethod( bool known_visible_parents )
     // Children have their final rendMethods, so clones will reflect the correct
     // post-boxing DOM structure.
     if ( getRendMethod() == erm_final && hasAttribute(attr_HasFirstLine) ) {
-        ensureFirstLine();
+        ldomDocument * doc = getDocument();
+        if ( !ensureFirstLine( doc->isBeingParsed() ) )
+            doc->_delayed_first_lines.add( getDataIndex() );
     }
 
     persist();
@@ -21469,6 +21471,45 @@ static void updateRendMethod( ldomNode * node )
 void ldomNode::initNodeRendMethodRecursive()
 {
     recurseElementsDeepFirst( updateRendMethod );
+    getDocument()->createDelayedFirstLines();
+}
+
+void ldomDocument::createDelayedFirstLines()
+{
+    if ( _delayed_first_lines.empty() )
+        return;
+    _stylesheet.push();
+    applyDocumentStyleSheet();
+    ldomNode * styled = NULL; // DocFragment or body whose stylesheets are applied
+    int nb_pushed = 0;
+    for ( int i=0; i < _delayed_first_lines.length(); i++ ) {
+        ldomNode * node = getTinyNode( _delayed_first_lines[i] );
+        // As updateStyleDataRecursive() does, apply the stylesheets of the
+        // DocFragment and body holding this node, outermost first.
+        LVArray<ldomNode *> holders;
+        for ( ldomNode * n = node; n && !n->isRoot(); n = n->getParentNode() ) {
+            if ( n->getNodeId() == el_DocFragment || n->getNodeId() == el_body )
+                holders.insert( 0, n );
+        }
+        ldomNode * holder = holders.empty() ? NULL : holders[holders.length()-1];
+        if ( holder != styled ) { // (nodes are in document order, so each is applied once)
+            for ( ; nb_pushed > 0; nb_pushed-- )
+                _stylesheet.pop();
+            for ( int j=0; j < holders.length(); j++ ) {
+                if ( holders[j]->applyNodeStylesheet() )
+                    nb_pushed++;
+            }
+            styled = holder;
+            _fontMap.clear(); // fonts may depend on the DocFragment
+        }
+        node->ensureFirstLine();
+    }
+    for ( ; nb_pushed > 0; nb_pushed-- )
+        _stylesheet.pop();
+    _stylesheet.pop();
+    _styleSheetCache.clear();
+    _fontMap.clear();
+    _delayed_first_lines.clear();
 }
 #endif
 
