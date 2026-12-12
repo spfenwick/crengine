@@ -6177,6 +6177,14 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
             if ( showCover )
                 pages->add( new LVRendPageInfo( _page_height ) );
             renderPartialFirst( pages, y0, width );
+            {
+                // Flush any pending write to the cache file (at least its header, if it has just
+                // been created): we don't save to it while in a partial first rendering, so it
+                // would otherwise only be flushed at document close time, over the cache file
+                // that a full rendering in a forked process may have saved in the meantime.
+                CRTimerUtil infinite;
+                _cacheFile->flush(false, infinite);
+            }
             if ( callback ) {
                 callback->OnFormatStart();
                 callback->OnFormatEnd();
@@ -19709,8 +19717,8 @@ ContinuousOperationResult ldomDocument::updateMap(CRTimerUtil & maxTime, LVDocVi
         // DOM is not saved either, for a quicker first page). Don't update the cache file:
         // a full rendering may have been done in a forked process (as KOReader does) and
         // saved to it, that we would overwrite. (If no full rendering is done before closing,
-        // the cache file holds nothing valid, and the book is loaded again at next opening.
-        // If we have written to it in the meantime, it is marked dirty, and ignored then.)
+        // the cache file holds nothing valid, and the book is loaded again at next opening.)
+        // Pending writes have been flushed in render(), so closing won't write over it either.
         CRLog::info("Partial first rendering, cache file not updated");
         return CR_DONE;
     }

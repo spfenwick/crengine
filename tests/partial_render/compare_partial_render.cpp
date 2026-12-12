@@ -36,6 +36,7 @@
 #include <vector>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static const int VISIT_LAST = -2; // --visit last
@@ -722,16 +723,20 @@ static int timeFirstPage(const Options & o, const std::string & css) {
 }
 
 // After a partial first open, close the book and reopen it, with and without partial
-// rerendering enabled, and compare with the full rendering. Done twice:
+// rerendering enabled, and compare with the full rendering. Done three times:
 // - closing right away: nothing is saved while only partially rendered, so the book
 //   must not be reopened from the cache file (and is loaded again);
-// - doing a full rendering before closing (as KOReader does in a forked process): the
-//   book must be reopened from the cache file, with that full rendering.
+// - doing a full rendering before closing: the book must be reopened from the cache
+//   file, with that full rendering;
+// - doing that full rendering in a forked process, which saves the cache file, before
+//   closing without it in the main process (as KOReader does): same expectation, the
+//   main process must not write over the cache file when closing.
 // Returns the number of differences, -1 on error.
 static int firstOpenCacheCheck(const Options & o, const std::string & css, LVColorDrawBuf & buf,
                                const std::vector<PageRec> & full) {
     int total = 0;
-    for (int full_before_close = 0; full_before_close <= 1; full_before_close++) {
+    enum { NO_FULL, FULL, FULL_IN_FORK };
+    for (int full_before_close = NO_FULL; full_before_close <= FULL_IN_FORK; full_before_close++) {
         ldomDocCache::clear();
         {
             LVDocView view(32);
@@ -743,18 +748,38 @@ static int firstOpenCacheCheck(const Options & o, const std::string & css, LVCol
             view.checkRender();
             buf.Clear(0xFFFFFF);
             view.Draw(buf, false);
-            if (full_before_close) {
-                // Disabling partial rerendering after a partial first rendering asks for a full one
-                if (!view.getDocument()->enablePartialRerendering(false))
+            pid_t child = 0;
+            if (full_before_close == FULL_IN_FORK) {
+                fflush(stdout);
+                child = fork();
+                if (child < 0)
                     return -1;
-                view.requestRender();
-                view.checkRender();
-                if (view.getDocument()->isPartialFirstRender())
+            }
+            if (full_before_close && child == 0) {
+                // Disabling partial rerendering after a partial first rendering asks for a full one
+                bool ok = view.getDocument()->enablePartialRerendering(false);
+                if (ok) {
+                    view.requestRender();
+                    view.checkRender();
+                    ok = !view.getDocument()->isPartialFirstRender();
+                }
+                if (full_before_close == FULL_IN_FORK) {
+                    if (ok)
+                        view.close(); // saves the cache file
+                    _exit(ok ? 0 : 1);
+                }
+                if (!ok)
+                    return -1;
+            }
+            if (child > 0) {
+                int status;
+                if (waitpid(child, &status, 0) != child || status != 0)
                     return -1;
             }
             view.close();
         }
         printf("closed after a partial first open%s:\n",
+               full_before_close == FULL_IN_FORK ? " and a full rendering in a forked process" :
                full_before_close ? " and a full rendering" : "");
         for (int with_partial = 1; with_partial >= 0; with_partial--) {
             LVDocView view(32);
@@ -782,7 +807,7 @@ static int firstOpenCacheCheck(const Options & o, const std::string & css, LVCol
                 return -1;
             printf("reopen %s partial rerendering: from cache %s, partial first rendering %s\n",
                    with_partial ? "with" : "without", from_cache ? "yes" : "no", partial_first ? "yes" : "no");
-            bool expected_from_cache = full_before_close;
+            bool expected_from_cache = full_before_close != NO_FULL;
             bool expected_partial_first = with_partial && !full_before_close;
             if (from_cache != expected_from_cache || partial_first != expected_partial_first) {
                 printf("  => unexpected\n");
