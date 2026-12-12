@@ -12747,7 +12747,7 @@ void ldomXRangeList::split( ldomXRange * r )
 
 #if BUILD_LITE!=1
 
-bool ldomDocument::findText( lString32 pattern, bool caseInsensitive, bool reverse, int minY, int maxY, ldomXRangeList & ranges, int maxCount, int maxHeight, int maxHeightCheckStartY, bool patternIsRegex, lUInt32 searchFlags )
+bool ldomDocument::findText( lString32 pattern, bool caseInsensitive, bool reverse, int minY, int maxY, ldomXRangeList & ranges, int maxCount, int maxHeight, int maxHeightCheckStartY, bool patternIsRegex, lUInt32 searchFlags, bool maxHeightCheckStartOnExistingMatch )
 {
     if ( minY<0 )
         minY = 0;
@@ -12815,7 +12815,7 @@ bool ldomDocument::findText( lString32 pattern, bool caseInsensitive, bool rever
         CRLog::debug("No text found: Range is empty");
         return false;
     }
-    return range.findText( pattern, caseInsensitive, reverse, ranges, maxCount, maxHeight, maxHeightCheckStartY, false, patternIsRegex, searchFlags );
+    return range.findText( pattern, caseInsensitive, reverse, ranges, maxCount, maxHeight, maxHeightCheckStartY, false, patternIsRegex, searchFlags, maxHeightCheckStartOnExistingMatch );
 }
 
 #if USE_SRELL_REGEX ==1
@@ -13679,7 +13679,7 @@ static bool buildReverseEnhancedSearchBlock(const ldomXPointerEx & end, const ld
     return buffer.hasNodes;
 }
 
-static bool findTextEnhanced(const lString32 & pattern, bool caseInsensitive, bool reverse, ldomXPointerEx & start, ldomXPointerEx & end, ldomXRangeList & ranges, int maxCount, int maxHeight, int maxHeightCheckStartY, bool checkMaxFromStart, bool patternIsRegex, lUInt32 searchFlags)
+static bool findTextEnhanced(const lString32 & pattern, bool caseInsensitive, bool reverse, ldomXPointerEx & start, ldomXPointerEx & end, ldomXRangeList & ranges, int maxCount, int maxHeight, int maxHeightCheckStartY, bool checkMaxFromStart, bool patternIsRegex, lUInt32 searchFlags, bool maxHeightCheckStartOnExistingMatch)
 {
     ranges.clear();
     if (pattern.empty())
@@ -13729,7 +13729,9 @@ static bool findTextEnhanced(const lString32 & pattern, bool caseInsensitive, bo
                         ldomXRange * firstRange = ranges[ranges.length() - 1];
                         ldomXPointer p(firstRange->getStart().getNode(), firstRange->getStart().getOffset());
                         int currentTextY = p.toPoint().y;
-                        if (maxHeightCheckStartY == -1 || currentTextY <= maxHeightCheckStartY)
+                        if (maxHeightCheckStartOnExistingMatch && maxHeightCheckStartY != -1)
+                            firstFoundTextY = maxHeightCheckStartY;
+                        else if (maxHeightCheckStartY == -1 || currentTextY <= maxHeightCheckStartY)
                             firstFoundTextY = currentTextY;
                     }
                     offs--;
@@ -13800,6 +13802,8 @@ static bool findTextEnhanced(const lString32 & pattern, bool caseInsensitive, bo
                         if (checkMaxFromStart) {
                             if (currentTextY >= firstFoundTextY + maxHeight)
                                 return ranges.length() > 0;
+                        } else if (maxHeightCheckStartOnExistingMatch && maxHeightCheckStartY != -1) {
+                            firstFoundTextY = maxHeightCheckStartY;
                         } else if (maxHeightCheckStartY == -1 || currentTextY >= maxHeightCheckStartY) {
                             firstFoundTextY = currentTextY;
                         }
@@ -13820,7 +13824,7 @@ static bool findTextEnhanced(const lString32 & pattern, bool caseInsensitive, bo
 // findTextEnhanced() helpers end
 
 /// searches for specified text inside range
-bool ldomXRange::findText( lString32 pattern, bool caseInsensitive, bool reverse, ldomXRangeList & ranges, int maxCount, int maxHeight, int maxHeightCheckStartY, bool checkMaxFromStart, bool patternIsRegex, lUInt32 searchFlags )
+bool ldomXRange::findText( lString32 pattern, bool caseInsensitive, bool reverse, ldomXRangeList & ranges, int maxCount, int maxHeight, int maxHeightCheckStartY, bool checkMaxFromStart, bool patternIsRegex, lUInt32 searchFlags, bool maxHeightCheckStartOnExistingMatch )
 {
     #if USE_UTF8PROC != 1
         // In non-utf8proc builds, some flags can't be used: strip them out.
@@ -13868,7 +13872,7 @@ bool ldomXRange::findText( lString32 pattern, bool caseInsensitive, bool reverse
         return false;
     if ( useEnhancedPlainSearch || useEnhancedRegexSearch ) {
         // Enhanced search needs the block buffer/origin mapping path.
-        return findTextEnhanced(pattern, caseInsensitive, reverse, _start, _end, ranges, maxCount, maxHeight, maxHeightCheckStartY, checkMaxFromStart, patternIsRegex, searchFlags);
+        return findTextEnhanced(pattern, caseInsensitive, reverse, _start, _end, ranges, maxCount, maxHeight, maxHeightCheckStartY, checkMaxFromStart, patternIsRegex, searchFlags, maxHeightCheckStartOnExistingMatch);
     }
     if ( reverse ) {
         // reverse search
@@ -13898,7 +13902,9 @@ bool ldomXRange::findText( lString32 pattern, bool caseInsensitive, bool reverse
                 if ( firstFoundTextY==-1 && maxHeight>0 ) {
                     ldomXPointer p( _end.getNode(), offs );
                     int currentTextY = p.toPoint().y;
-                    if (maxHeightCheckStartY == -1 || currentTextY <= maxHeightCheckStartY)
+                    if (maxHeightCheckStartOnExistingMatch && maxHeightCheckStartY != -1)
+                        firstFoundTextY = maxHeightCheckStartY;
+                    else if (maxHeightCheckStartY == -1 || currentTextY <= maxHeightCheckStartY)
                         firstFoundTextY = currentTextY;
                 }
                 ranges.add( new ldomXRange(ldomXPointerEx(_end.getNode(), offs), ldomXPointerEx(_end.getNode(), endpos), 1) );
@@ -13944,7 +13950,9 @@ bool ldomXRange::findText( lString32 pattern, bool caseInsensitive, bool reverse
                         if ( currentTextY>=firstFoundTextY+maxHeight )
                             return ranges.length()>0;
                     } else {
-                        if (maxHeightCheckStartY == -1 || currentTextY >= maxHeightCheckStartY)
+                        if (maxHeightCheckStartOnExistingMatch && maxHeightCheckStartY != -1)
+                            firstFoundTextY = maxHeightCheckStartY;
+                        else if (maxHeightCheckStartY == -1 || currentTextY >= maxHeightCheckStartY)
                             firstFoundTextY = currentTextY;
                     }
                 }
