@@ -184,6 +184,18 @@ compares each page (content range, footnotes, pixels) with a full rendering;
 "book" mode flags, which found the dropped top margins that the default
 (full featured) flags don't show.
 
+### Benchmark book
+
+The Matter with Things, by Iain McGilchrist, has been used throughout as the
+benchmark of a large book with many footnotes. It has 3365 stable pages (at
+1500 characters per page, whatever the screen and font sizes), 366 of them
+being the notes. Its content is split over 67 DocFragments (one per HTML file),
+with 72000 elements in total. Its 5437 notes are not in the chapters linking to
+them: they are all together in one of these DocFragments, which holds only
+notes.
+
+### Timing on desktop
+
 Measured in the KOReader emulator (desktop, 1072x1448, a large EPUB): opening
 with a partial first rendering took 0.07s, against 1.93s for a full rendering; the estimated page count
 was 1053 for 933 real pages.
@@ -243,3 +255,101 @@ was 1053 for 933 real pages.
   background rendering.
 - A book opened from a cache file made with other settings gets a full
   rendering, not a partial first one.
+
+## Plan for upstreaming
+
+The changes are to be proposed as a sequence of small pull requests. The first
+three bring the main gain, a fast first opening with stable page breaks. The
+next ones then reduce the time taken to load the document, which is most of
+what remains before the first page.
+
+### Sequence
+
+| Step | Pull request | Depends on |
+|---|---|---|
+| A | Fixes to the existing partial rerendering | - |
+| B | Partial first rendering when opening a book | A, and the frontend change that enables it |
+| C | In-page footnotes located in other DocFragments | B |
+| | **Milestone: fast first opening, with stable page breaks** | |
+| D | CSS: index selectors by class name | - |
+| E | CSS: reuse selector matches between similar elements | D |
+| F | Avoid repeated work for each element when loading | B (they change the same code) |
+| G | Cache file: compress with zstd level 1 | - |
+
+Two other changes are independent, and can be proposed at any time:
+
+- getting the pages of page map items without formatting their paragraphs
+  (branch `page-map-speedup`): 1.3s to 0.4s with the book used below, when it
+  is given a synthetic page map;
+- using the book stylesheets for `::first-line` when it is created on
+  re-rendering.
+
+### What goes in each step
+
+**A. Fixes to the existing partial rerendering.** `21cc9d44`, `d497e07e`,
+`fbdb2b89`, `af7abb49`, `3e6276a8`, and the part of `06559e63` that keeps
+footnotes still pending at the end of a book from being lost. About 70 lines.
+
+**B. Partial first rendering.** `b2b78154`, `f367b491`, `88866de6`, `5c3585ff`,
+`e84e56f4` (except the zstd level, which is G) and `e0a2b5bc`. About 350 to 400
+lines, best proposed as three commits: placeholders and their estimates, cache
+file handling, and keeping styles after loading. It also needs these fixes,
+which are not on this branch yet:
+
+- HTML and FB2 documents are loaded with two document writers, and the second
+  one cancelled the styles re-init requested by the first one;
+- nodes not rendered yet were formatted with a null width to get their
+  position, which used a lot of memory with very large books;
+- no partial first rendering when a single DocFragment holds nearly all the
+  text, as rendering it takes about as long as a full rendering.
+
+Without C, footnotes located in other DocFragments are missing until the full
+rendering is done, and page breaks move when it replaces the partial one.
+
+**C. In-page footnotes located in other DocFragments.** `0c040541`,
+`0a01d60f`, `002063a9` and `c601f20e`. About 400 lines, mostly in
+`lvtinydom.cpp`. To keep `lvpagesplitter` simple, it is to be proposed with two
+changes from what is described above, not on this branch yet:
+
+- footnotes that don't fit on a DocFragment's last page are put on a
+  footnotes-only page, instead of being carried to the next DocFragment (the
+  other part of `06559e63`). The page breaks of the next DocFragment may then
+  differ from a full rendering's, only in that case;
+- the lines of these footnotes are given to the page splitter with the usual
+  `enterFootNote()`, `AddLine()` and `leaveFootNote()`, instead of
+  `addExternalFootNoteLine()`.
+
+The reason for C is that page breaks depend on footnotes. With The Matter with
+Things, whose notes are all in a separate file (desktop, 1404x1872, font
+size 26, partial first rendering compared with the full rendering):
+
+| | Rendered pages | Page breaks inside chapters also in the full rendering |
+|---|---|---|
+| With C | 1290 (as the full rendering) | 879 of 879 |
+| Without C | 1137 | 72 of 726 |
+
+**D to G.** Not on this branch, except G (in `e84e56f4`). D is about 155 lines,
+E 290, F 100, and G a single setting. G doesn't change the time to the first
+page: it shortens the saving of the cache file, done in the background.
+
+`tests/partial_render` (about 1900 lines) is larger than most of these changes:
+whether to include it is to be discussed with A.
+
+### Projected timings
+
+Time from opening The Matter with Things (72000 elements), with no cache file,
+to its first page being drawn, on a reMarkable 1:
+
+| After step | Loading | Rendering and drawing | First page |
+|---|---|---|---|
+| Current upstream | 11s | 34s | about 45s |
+| **A, B and C** | 11s | 0.7s | **about 12s** |
+| D | 6.6s | 0.7s | about 7.3s |
+| E | 4.6s | 0.7s | about 5.3s |
+| F | 3.9s | 0.7s | 4.6s |
+
+Only the last row was measured as a whole, on a development build that also had
+other changes. The others are projections, adding up loading and rendering
+times measured at different stages of this work: they are to be measured again
+on each pull request. The full rendering still takes about 34s, but in the
+background.
