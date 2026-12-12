@@ -7348,6 +7348,52 @@ bool LVCssSelector::quickClassCheck(const lUInt32 *classHashes, size_t size) con
     return false;
 }
 
+bool LVCssSelectorRule::dependsOnlyOnMatchKey() const {
+    // (LVCssMatchKey doesn't include boxing elements)
+    if ( _id <= EL_BOXING_END && _id >= EL_BOXING_START )
+        return false;
+    switch (_type) {
+    case cssrt_universal:
+    case cssrt_parent:
+    case cssrt_ancessor:
+    case cssrt_class:
+        return true;
+    case cssrt_attrset:
+        return _attrid != attr_InnerText; // (not a real attribute)
+    default:
+        return false;
+    }
+}
+
+bool LVCssSelectorRule::isMissingAttribute( const ldomNode * node ) const {
+    if ( _type == cssrt_id )
+        return !node->hasAttribute(attr_id);
+    if ( _type >= cssrt_attrset && _type <= cssrt_attrcontains_i )
+        return _attrid != attr_InnerText && !node->hasAttribute(_attrid);
+    return false;
+}
+
+bool LVCssSelector::mayMatchSameKey( const ldomNode * node, bool & needs_check ) const {
+    needs_check = false;
+    bool in_combinator = false;
+    for ( const LVCssSelectorRule * rule = _rules.get(); rule; rule = rule->getNext() ) {
+        if ( rule->isCombinator() )
+            in_combinator = true; // next rules are not about this node
+        if ( !rule->dependsOnlyOnMatchKey() )
+            needs_check = true;
+        if ( !in_combinator ) {
+            // Any rule about this node itself that fails because of what is in the key
+            // is enough to know this selector never matches
+            if ( rule->isMissingAttribute(node) )
+                return false;
+            const ldomNode * n = node;
+            if ( rule->dependsOnlyOnMatchKey() && !rule->check(n) )
+                return false;
+        }
+    }
+    return needs_check || check(node);
+}
+
 bool parse_attr_value( const char * &str, char * buf, bool &parse_trailing_i, char stop_char=']' )
 {
     int pos = 0;
@@ -8004,7 +8050,7 @@ LVCssSelector::LVCssSelector( LVCssSelector & v )
 void LVStyleSheet::set(LVPtrVector<LVCssSelector> & v  )
 {
     _selectors.clear();
-    _class_index.invalidate();
+    selectorsChanged();
     if ( !v.size() )
         return;
     _selectors.reserve( v.size() );
@@ -8103,7 +8149,132 @@ LVCssSelector * LVCssSelectorClassIndex::Walker::next()
     return _index._selectors[best];
 }
 
-void LVStyleSheet::apply( const ldomNode * node, css_style_rec_t * style ) const
+LVCssMatchKey::LVCssMatchKey( const ldomNode * node )
+    : _length(0), _hash(0)
+{
+    if ( node->isNull() || !node->isElement() || node->getNodeId() == el_cloneNode || node->isBoxingNode(true) )
+        return;
+    int len = 0;
+    while ( node && !node->isNull() ) {
+        int nb_attrs = node->getAttrCount();
+        if ( len + 1 + nb_attrs + 1 > MAX_LENGTH )
+            return;
+        lUInt16 id = node->getNodeId();
+        _data[len++] = ((lUInt32)nb_attrs << 16) | id;
+        bool class_seen = false;
+        for ( int i=0; i < nb_attrs; i++ ) {
+            const lxmlAttribute * attr = node->getAttribute(i);
+            _data[len++] = attr->id;
+            if ( attr->id == attr_class && !class_seen ) { // (only the first one is used, if many with different namespaces)
+                class_seen = true;
+                _data[len++] = attr->index; // (same index for the same value)
+            }
+        }
+        if ( id == el_DocFragment )
+            break; // selectors are not checked further
+        node = node->getUnboxedParent();
+    }
+    for ( int i=0; i < len; i++ )
+        _hash = _hash * 31 + _data[i];
+    _hash ^= _hash >> 15;
+    _length = len;
+}
+
+void LVCssMatchCache::clear()
+{
+    _buckets.clear();
+    _entries.clear();
+    _keys.clear();
+    _matches.clear();
+}
+
+bool LVCssMatchCache::find( const LVCssMatchKey & key, const Match * & matches, int & count ) const
+{
+    if ( _buckets.length() == 0 )
+        return false;
+    for ( int i = _buckets[key.getHash() % NB_BUCKETS]; i >= 0; i = _entries[i].next ) {
+        const Entry & e = _entries[i];
+        if ( e.hash == key.getHash() && e.key_length == key.getLength()
+                && memcmp(_keys.ptr() + e.key_start, key.getData(), e.key_length * sizeof(lUInt32)) == 0 ) {
+            matches = _matches.ptr() + e.matches_start;
+            count = e.matches_count;
+            return true;
+        }
+    }
+    return false;
+}
+
+void LVCssMatchCache::add( const LVCssMatchKey & key )
+{
+    if ( _entries.length() >= MAX_ENTRIES )
+        clear(); // unusual document: don't let this grow
+    if ( _buckets.length() == 0 ) {
+        _buckets.reserve(NB_BUCKETS);
+        for ( int i=0; i < NB_BUCKETS; i++ )
+            _buckets.add(-1);
+    }
+    Entry e;
+    e.hash = key.getHash();
+    e.key_start = _keys.length();
+    e.key_length = key.getLength();
+    e.matches_start = _matches.length();
+    e.matches_count = 0;
+    int & bucket = _buckets[e.hash % NB_BUCKETS];
+    e.next = bucket;
+    bucket = _entries.length();
+    for ( int i=0; i < key.getLength(); i++ )
+        _keys.add( key.getData()[i] );
+    _entries.add(e);
+}
+
+void LVCssMatchCache::addMatch( const LVCssSelector * selector, bool needs_check )
+{
+    Match m;
+    m.selector = selector;
+    m.needs_check = needs_check;
+    _matches.add(m);
+    _entries[_entries.length()-1].matches_count++;
+}
+
+// Set to 1 to check that LVCssMatchCache gives the selectors a full check would give
+#ifndef DEBUG_CSS_MATCH_CACHE
+#define DEBUG_CSS_MATCH_CACHE 0
+#endif
+
+#if DEBUG_CSS_MATCH_CACHE==1
+void LVStyleSheet::checkMatches( const ldomNode * node, const LVCssMatchCache::Match * matches, int count ) const
+{
+    static int nb_checked = 0, nb_tocheck = 0, nb_bad = 0;
+    lUInt16 id = node->getNodeId();
+    const LVCssSelector * s0 = _selectors[0];
+    const LVCssSelector * s1 = id>0 && id<_selectors.length() ? _selectors[id] : NULL;
+    int i = 0;
+    bool ok = true;
+    while ( s0 || s1 ) {
+        const LVCssSelector * & s = !s1 || (s0 && s0->getSpecificity() < s1->getSpecificity()) ? s0 : s1;
+        if ( s->check(node) ) {
+            while ( i < count && matches[i].needs_check && !matches[i].selector->check(node) )
+                i++;
+            if ( i >= count || matches[i].selector != s )
+                ok = false;
+            i++;
+        }
+        s = s->getNext();
+    }
+    for ( ; i < count; i++ ) {
+        if ( !matches[i].needs_check || matches[i].selector->check(node) )
+            ok = false;
+    }
+    for ( i = 0; i < count; i++ )
+        nb_tocheck += matches[i].needs_check;
+    if ( !ok && nb_bad++ < 10 )
+        printf("CSS MATCH CACHE: wrong matches for node %x <%s>\n", node->getDataIndex(), LCSTR(node->getNodeName()));
+    if ( (++nb_checked % 20000) == 0 )
+        printf("CSS MATCH CACHE: %d hits checked, %d wrong, %d selectors needing a check, %d keys\n", nb_checked, nb_bad, nb_tocheck, _match_cache.length());
+}
+#endif
+
+void LVStyleSheet::apply( const ldomNode * node, css_style_rec_t * style, const LVCssMatchKey * key ) const
 {
     if (!_selectors.length())
         return; // no rules!
@@ -8166,6 +8337,34 @@ void LVStyleSheet::apply( const ldomNode * node, css_style_rec_t * style ) const
         }
     }
     
+    if ( key && !key->isUsable() )
+        key = NULL;
+    if ( key ) {
+        const LVCssMatchCache::Match * matches;
+        int count;
+        if ( _match_cache.find( *key, matches, count ) ) {
+            #if DEBUG_CSS_MATCH_CACHE==1
+            checkMatches( node, matches, count );
+            #endif
+            for ( int i=0; i < count; i++ )
+                matches[i].selector->apply( node, style, matches[i].needs_check );
+            return;
+        }
+        // First time we meet this key: remember the selectors that match, as we apply them
+        _match_cache.add( *key );
+    }
+    auto applySelector = [&]( const LVCssSelector * selector ) {
+        if ( !key ) {
+            selector->apply( node, style );
+            return;
+        }
+        bool needs_check;
+        if ( selector->mayMatchSameKey( node, needs_check ) ) {
+            _match_cache.addMatch( selector, needs_check );
+            selector->apply( node, style, needs_check );
+        }
+    };
+
     // _selectors[0] holds the ordered chain of selectors starting (from
     // the right of the selector) with a rule with no element name attached
     // (eg. "div p .quote1", class name .quote1 should be checked against
@@ -8202,14 +8401,14 @@ void LVStyleSheet::apply( const ldomNode * node, css_style_rec_t * style ) const
             {
                 // step by sel_0
                 if (use_class_index || selector_0->quickClassCheck(class_hash_array.ptr(), class_hash_array.length()))
-                    selector_0->apply( node, style );
+                    applySelector( selector_0 );
                 selector_0 = use_class_index ? class_walker.next() : selector_0->getNext();
             }
             else
             {
                 // step by sel_id
                 if (selector_id->quickClassCheck(class_hash_array.ptr(), class_hash_array.length()))
-                    selector_id->apply( node, style );
+                    applySelector( selector_id );
                 selector_id = selector_id->getNext();
             }
         }
@@ -8217,7 +8416,7 @@ void LVStyleSheet::apply( const ldomNode * node, css_style_rec_t * style ) const
         {
             // step by sel_id
             if (selector_id->quickClassCheck(class_hash_array.ptr(), class_hash_array.length()))
-                selector_id->apply( node, style );
+                applySelector( selector_id );
             selector_id = selector_id->getNext();
         }
         else
@@ -8391,7 +8590,7 @@ bool LVStyleSheet::parseAndAdvance( const char * &str, bool useragent_sheet, lSt
         {
             // Ok:
             // place rules to sheet
-            _class_index.invalidate();
+            selectorsChanged();
             for (LVCssSelector * next, * p = selector; p; p = next) {
                 next = p->getNext();
                 insert_into_selectors(p, _selectors);
@@ -8479,7 +8678,7 @@ bool LVStyleSheet::gatherNodeMatchingRulesets(ldomNode * node, const char * str,
 }
 
 void LVStyleSheet::merge(const LVStyleSheet &other) {
-    _class_index.invalidate();
+    selectorsChanged();
     int length = other._selectors.length();
     if (length > _selectors.length())
         _selectors.set(length - 1, nullptr);
