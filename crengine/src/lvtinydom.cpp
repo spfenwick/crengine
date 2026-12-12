@@ -10796,7 +10796,22 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
         // scanning the next lines
         int firstLineSrcIndex = -1;
         int laterLineSrcIndex = -1;
-        ldomXPointerEx xp(node, offset);
+        // Comparing xpointers is expensive (it needs the index of each of their ancestors among
+        // its siblings, which can be thousands): it's only needed when no src comes from our node.
+        bool has_exact_src = false;
+        for ( int i=0; i<txtform->GetSrcCount(); i++ ) {
+            const src_text_fragment_t * src = txtform->GetSrcInfo(i);
+            if ( (src->flags & LTEXT_SRC_IS_OBJECT) && (src->o.objflags & LTEXT_OBJECT_IS_FLOAT) )
+                continue;
+            if ( !(src->flags & LTEXT_IS_FIRST_LINE_CLONE) && src->object
+                        && ((ldomNode*)(src->object))->getEffectiveNode() == node ) {
+                has_exact_src = true;
+                break;
+            }
+        }
+        ldomXPointerEx xp;
+        if ( !has_exact_src )
+            xp = ldomXPointerEx(node, offset);
         // printf("getRect(%s)\n", LCSTR(xp.toStringV1()));
         for ( int i=0; i<txtform->GetSrcCount(); i++ ) {
             const src_text_fragment_t * src = txtform->GetSrcInfo(i);
@@ -10864,8 +10879,8 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
             lastIndex = i;
             lastLen =  isObject ? 0 : src->t.len;
             lastOffset = isObject ? 0 : src->t.offset;
-            ldomXPointerEx xp2((ldomNode*)src->object, lastOffset);
-            if ( !is_first_line_clone && xp2.compare(xp)>0 ) {
+            if ( !has_exact_src && !is_first_line_clone
+                    && ldomXPointerEx((ldomNode*)src->object, lastOffset).compare(xp)>0 ) {
                 // (Not if we are still in the first line clones segment,
                 // we want to use the one from the normal segment.)
                 srcIndex = i;
