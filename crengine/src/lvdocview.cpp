@@ -969,11 +969,28 @@ void LVDocView::updatePageMapInfo(LVPageMap * pagemap) {
     //    skip the sorting below in the usual case of a page list in reading order.
     bool needs_sort = false;
     int prev_doc_y = 0;
+    // Getting the exact position of an item needs its paragraph to be formatted, which is
+    // expensive with the thousands of items of a synthetic page map. When the paragraph is
+    // fully on a single page, its own position is enough to get the page: use it, and let
+    // getDocY() get the exact one if it is ever needed.
+    LVArray<int> approx_items;
     for (int i = 0; i < nb; i++) {
         LVPageMapItem * item = pagemap->getChild(i);
         int doc_y = -1;
-        if (!item->getXPointer().isNull())
-            doc_y = item->getDocY(true); // refresh
+        bool is_approx = false;
+        if (!item->getXPointer().isNull()) {
+            ldomNode * final_node = item->getXPointer().getFinalNode();
+            if (final_node && item->getXPointer().getNode()->isText() && ldomXPointerEx(item->getXPointer()).isVisible()) {
+                lvRect rc;
+                final_node->getAbsRect(rc);
+                if (rc.height() > 0 && m_pages.FindNearestPage(rc.top, 0) == m_pages.FindNearestPage(rc.bottom-1, 0)) {
+                    doc_y = rc.top;
+                    is_approx = true;
+                }
+            }
+            if (!is_approx)
+                doc_y = item->getDocY(true); // refresh
+        }
         if (doc_y < 0) {
             // Position not resolvable (ie. XPointer to a node not found): keep this
             // item next to its predecessor in the list, and have it get its page
@@ -989,14 +1006,23 @@ void LVDocView::updatePageMapInfo(LVPageMap * pagemap) {
             page = getExternalPageNumber(page);
         item->_doc_y = doc_y;
         item->_page = page;
+        if (is_approx)
+            approx_items.add(i);
         if (doc_y < prev_doc_y)
             needs_sort = true;
         prev_doc_y = doc_y;
     }
     // 2) Order items by their resolved position, so consumers can expect the page
     //    map to be in reading order (and can binary search it by position).
-    if (needs_sort)
+    if (needs_sort) {
+        for (int i = 0; i < approx_items.length(); i++)
+            pagemap->getChild(approx_items[i])->getDocY(true);
         pagemap->sortByDocY();
+    }
+    else {
+        for (int i = 0; i < approx_items.length(); i++)
+            pagemap->getChild(approx_items[i])->_doc_y = -1; // have getDocY() get it when needed
+    }
     // 3) Ensure page numbers never go backward: items with no page number get the one
     //    of their (now, in reading order) predecessor. Positions being ordered, the
     //    page numbers computed above can't go backward otherwise.
