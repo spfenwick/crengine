@@ -3971,6 +3971,9 @@ ldomDocument::ldomDocument()
 , _rerendering_delayed(false)
 , _partial_rerendering_enabled(false)
 , _partial_first_render(false)
+, _loading_frag_chars(0)
+, _loading_frag_blocks(0)
+, _loading_frag_images(0)
 , _partial_rerenderings_count(0)
 , _partial_rerendering_fake_node_style_hash(0)
 , _partial_rendering_id(0)
@@ -4029,6 +4032,9 @@ ldomDocument::ldomDocument( ldomDocument & doc )
 , _rerendering_delayed(false)
 , _partial_rerendering_enabled(false)
 , _partial_first_render(false)
+, _loading_frag_chars(0)
+, _loading_frag_blocks(0)
+, _loading_frag_images(0)
 , _partial_rerenderings_count(0)
 , _partial_rerendering_fake_node_style_hash(0)
 , _partial_rendering_id(0)
@@ -6017,6 +6023,23 @@ void ldomDocument::renderPartialFirst( LVRendPageList * pages, int y0, int width
     ldomNode * root = getRootNode();
     ldomNode * container = root->getChildNode(0);
     int nb_children = container->getChildCount();
+
+    // Content counts of each DocFragment, gathered while loading (see ldomElementWriter::onBodyExit()):
+    // walking the DocFragments to count them would have all their text decompressed (seconds on
+    // slow devices with large books). Not available when loaded from an older cache file.
+    struct FragCounts { int chars; int blocks; int images; bool set; };
+    LVArray<FragCounts> counts( nb_children, FragCounts{0, 0, 0, false} );
+    {
+        lString8 str = UnicodeToUtf8( getProps()->getStringDef(DOC_PROP_FRAGMENTS_COUNTS, "") );
+        const char * p = str.c_str();
+        int idx, c, b, im, n;
+        while ( sscanf( p, "%d,%d,%d,%d;%n", &idx, &c, &b, &im, &n ) == 4 ) {
+            if ( idx >= 0 && idx < nb_children )
+                counts[idx] = FragCounts{ c, b, im, true };
+            p += n;
+        }
+    }
+
     int y = 0;
     for ( int i=0; i < nb_children; i++ ) {
         ldomNode * frag = container->getChildNode(i);
@@ -6024,10 +6047,10 @@ void ldomDocument::renderPartialFirst( LVRendPageList * pages, int y0, int width
             continue;
         int h = 0;
         if ( frag->getNodeId() == el_DocFragment && frag->getRendMethod() != erm_invisible ) {
-            int nb_chars = 0;
-            int nb_blocks = 0;
-            int nb_images = 0;
-            ldomNode * node = frag;
+            int nb_chars = counts[i].chars;
+            int nb_blocks = counts[i].blocks;
+            int nb_images = counts[i].images;
+            ldomNode * node = counts[i].set ? NULL : frag; // no counts: walk the DocFragment
             while ( node ) {
                 if ( node->isText() ) {
                     nb_chars += node->getText().length();
@@ -6812,6 +6835,12 @@ void ldomElementWriter::onBodyEnter()
 {
     _bodyEnterCalled = true;
 #if BUILD_LITE!=1
+    if ( _element && _element->getNodeId() == el_DocFragment ) {
+        // Start counting this DocFragment's content (see onBodyExit())
+        _document->_loading_frag_chars = 0;
+        _document->_loading_frag_blocks = 0;
+        _document->_loading_frag_images = 0;
+    }
     //CRLog::trace("onBodyEnter() for node %04x %s", _element->getDataIndex(), LCSTR(_element->getNodeName()));
     if ( _document->isDefStyleSet() && _element ) {
         _element->initNodeStyle();
@@ -9608,6 +9637,20 @@ void ldomElementWriter::onBodyExit()
 //    }
     _element->initNodeRendMethod();
 
+    // Count the DocFragment's content, for the partial first rendering estimates (see
+    // renderPartialFirst()): the same counts it would otherwise get by walking it
+    lUInt16 id = _element->getNodeId();
+    if ( id == el_img || id == el_image )
+        _document->_loading_frag_images++;
+    else if ( _element->getRendMethod() == erm_final )
+        _document->_loading_frag_blocks++;
+    if ( id == el_DocFragment ) {
+        _document->_loading_frags_counts << fmt::decimal(_element->getNodeIndex())
+            << "," << fmt::decimal(_document->_loading_frag_chars)
+            << "," << fmt::decimal(_document->_loading_frag_blocks)
+            << "," << fmt::decimal(_document->_loading_frag_images) << ";";
+    }
+
     if ( _stylesheetIsSet )
         _document->getStyleSheet()->pop();
 #endif
@@ -9634,6 +9677,9 @@ void ldomElementWriter::onText( const lChar32 * text, int len, lUInt32, bool ins
         }
         lString8 s8 = UnicodeToUtf8(text, len);
         _element->insertChildText(s8, insert_before_last_child);
+#if BUILD_LITE!=1
+        _document->_loading_frag_chars += len; // see onBodyExit()
+#endif
     }
     //logfile << "}";
 }
@@ -10004,6 +10050,12 @@ ldomDocumentWriter::~ldomDocumentWriter()
         //if ( !_document->validateDocument() )
         //    CRLog::error("*** document style validation failed!!!");
         _document->updateRenderContext();
+        if ( !_document->_loading_frags_counts.empty() ) {
+            // Keep the DocFragments content counts (in the cache file too), for
+            // a partial first rendering, now or when reopening from the cache
+            _document->getProps()->setString(DOC_PROP_FRAGMENTS_COUNTS, _document->_loading_frags_counts);
+            _document->_loading_frags_counts.clear();
+        }
         _document->dumpStatistics();
         if ( _document->_nodeStylesInvalidIfLoadingReasons ) {
             if ( _document->_nodeStylesInvalidIfLoadingReasons & NODE_STYLES_INVALID_PECULIAR_CSS_PSEUDOCLASSES ) {
