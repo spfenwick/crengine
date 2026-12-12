@@ -6111,7 +6111,7 @@ void ldomDocument::renderPartialFirst( LVRendPageList * pages, int y0, int width
     }
     _rendered = true;
     _partial_first_render = true;
-    setCacheFileStale(true); // the DOM should be saved (with an invalid rendering hash)
+    setCacheFileStale(true); // to be saved once a full rendering is done (see updateMap())
     // An empty page list, as the cache file is expected to have one
     _pagesData.reset();
     {
@@ -6208,8 +6208,8 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
             // Be sure we don't save a cache with partial rendering stuff: any previous cache (even
             // the one we opened from) will be fine if we are going to reload from it: the DOM will
             // be available, and if the rendering hash doesn't match, a full rerendering will be made.
-            // (Not if we were opened with a partial rendering: the cache may not hold the DOM
-            // yet. It is saved with an invalid rendering hash, see saveChanges().)
+            // (Not if we were opened with a partial rendering: the cache file doesn't hold the
+            // DOM yet, it will be saved once a full rendering is done, see updateMap().)
             if ( !_partial_first_render )
                 setCacheFileStale(false);
 
@@ -19701,11 +19701,12 @@ ContinuousOperationResult ldomDocument::updateMap(CRTimerUtil & maxTime, LVDocVi
     }
 
     if ( _partial_first_render ) {
-        // The DOM was saved just after the partial first rendering (see LVDocView::Render()),
-        // and the rendering is not worth saving (and can't be loaded). Don't update the cache
-        // file: a full rendering may have been done in a forked process and saved to it, that
-        // we would overwrite. (If we have written to it in the meantime, it is marked dirty,
-        // and will be ignored at next loading.)
+        // Only placeholders, or DocFragments rendered when drawn: not worth saving (and the
+        // DOM is not saved either, for a quicker first page). Don't update the cache file:
+        // a full rendering may have been done in a forked process (as KOReader does) and
+        // saved to it, that we would overwrite. (If no full rendering is done before closing,
+        // the cache file holds nothing valid, and the book is loaded again at next opening.
+        // If we have written to it in the meantime, it is marked dirty, and ignored then.)
         CRLog::info("Partial first rendering, cache file not updated");
         return CR_DONE;
     }
