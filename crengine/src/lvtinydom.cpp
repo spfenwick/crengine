@@ -5658,8 +5658,9 @@ bool ldomDocument::layoutFootNoteStandalone( ldomNode * fnode, ldomNode * fragme
     fnode->initNodeStyleRecursive( NULL, frag_idx );
     for ( int i=0; i < nb_pushed; i++ )
         _stylesheet.pop();
-    _styleSheetCache.clear();
     _stylesheet.pop();
+    // (We don't clear _styleSheetCache: the next footnotes are most often in the same
+    // DocFragment, prepareLinkedFootNotes() clears it when done with all of them.)
     fnode->initNodeRendMethodRecursive();
 
     // Width available to the footnote, and x of its parent content box
@@ -5729,6 +5730,8 @@ void ldomDocument::prepareLinkedFootNotes( ldomNode * fragment ) {
         if ( whole || !layoutFootNoteStandalone( fnode, target_frag ) )
             frags.add( target_frag );
     });
+    // Parsed stylesheets have been kept from one footnote to the next: drop them now
+    _styleSheetCache.clear();
     for ( int i=0; i < frags.length(); i++ )
         partialRender( frags[i] );
 }
