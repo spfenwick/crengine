@@ -458,6 +458,9 @@ public:
     lString8 & assign(const value_type * str, size_type count);
     /// string fragment assignment
     lString8 & assign(const lString8 & str, size_type offset, size_type count);
+    /// 32-bit C-string fragment assignment, converted to UTF-8: cheaper than UnicodeToUtf8()
+    /// when converting many strings, as our buffer is reused
+    lString8 & assignUtf8(const lChar32 * str, size_type count);
     /// C-string assignment
     lString8 & operator = (const value_type * str) { return assign(str); }
     /// string copy assignment

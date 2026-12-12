@@ -165,6 +165,7 @@ LDOMNameIdMap::LDOMNameIdMap(lUInt16 maxId)
     m_by_name = new LDOMNameIdMapItem * [m_size]();
     m_sorted = true;
     m_changed = false;
+    memset( m_name_cache, 0, sizeof(m_name_cache) );
 }
 
 /// Copy constructor
@@ -189,6 +190,7 @@ LDOMNameIdMap::LDOMNameIdMap( LDOMNameIdMap & map )
             m_by_name[i] = NULL;
     }
     m_sorted = map.m_sorted;
+    memset( m_name_cache, 0, sizeof(m_name_cache) );
 }
 
 LDOMNameIdMap::~LDOMNameIdMap()
@@ -214,6 +216,12 @@ const LDOMNameIdMapItem * LDOMNameIdMap::findItem( const lChar32 * name )
 {
     if (m_count==0 || !name || !*name)
         return NULL;
+    lUInt32 hash = 0;
+    for ( const lChar32 * p = name; *p; p++ )
+        hash = hash * 31 + *p;
+    const LDOMNameIdMapItem * & cached = m_name_cache[ (hash ^ (hash >> 6)) % NAME_CACHE_SIZE ];
+    if ( cached && lStr_cmp( name, cached->value.c_str() ) == 0 )
+        return cached;
     if (!m_sorted)
         Sort();
     lUInt16 a, b, c;
@@ -223,8 +231,10 @@ const LDOMNameIdMapItem * LDOMNameIdMap::findItem( const lChar32 * name )
     for (;;) {
         c = (a + b)>>1;
         r = lStr_cmp( name, m_by_name[c]->value.c_str() );
-        if (r == 0)
-            return m_by_name[c]; // found
+        if (r == 0) {
+            cached = m_by_name[c]; // found
+            return cached;
+        }
         if (b==a+1)
             return NULL; // not found
         if (r>0) {
@@ -312,6 +322,7 @@ void LDOMNameIdMap::Clear()
             delete m_by_name[i];
     }
     memset( m_by_id, 0, sizeof(LDOMNameIdMapItem *)*m_size);
+    memset( m_name_cache, 0, sizeof(m_name_cache) );
     m_count = 0;
 }
 

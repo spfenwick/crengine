@@ -3215,6 +3215,35 @@ lString32 Utf8ToUnicode( const char * s, int sz ) {
 }
 
 
+/// encode to UTF-8 into buf (which must be large enough), returns the end of what was written
+static lChar8 * encodeUtf8(const lChar32 * s, int count, lChar8 * buf)
+{
+    const lChar32 * end = s + count;
+    while ( s < end ) {
+        lUInt32 ch = *s++;
+        if (!(ch & ~0x7F)) {
+            *buf++ = ( (lUInt8)ch );
+        } else if (!(ch & ~0x7FF)) {
+            *buf++ = ( (lUInt8) ( ((ch >> 6) & 0x1F) | 0xC0 ) );
+            *buf++ = ( (lUInt8) ( ((ch ) & 0x3F) | 0x80 ) );
+        } else if (!(ch & ~0xFFFF)) {
+            *buf++ = ( (lUInt8) ( ((ch >> 12) & 0x0F) | 0xE0 ) );
+            *buf++ = ( (lUInt8) ( ((ch >> 6) & 0x3F) | 0x80 ) );
+            *buf++ = ( (lUInt8) ( ((ch ) & 0x3F) | 0x80 ) );
+        } else if (!(ch & ~0x1FFFFF)) {
+            *buf++ = ( (lUInt8) ( ((ch >> 18) & 0x07) | 0xF0 ) );
+            *buf++ = ( (lUInt8) ( ((ch >> 12) & 0x3F) | 0x80 ) );
+            *buf++ = ( (lUInt8) ( ((ch >> 6) & 0x3F) | 0x80 ) );
+            *buf++ = ( (lUInt8) ( ((ch ) & 0x3F) | 0x80 ) );
+        } else {
+            // invalid codepoint
+            // In Unicode Standard codepoint must be in range U+0000 .. U+10FFFF
+            *buf++ = '?';
+        }
+    }
+    return buf;
+}
+
 lString8 UnicodeToUtf8(const lChar32 * s, int count)
 {
     if (count <= 0)
@@ -3224,33 +3253,19 @@ lString8 UnicodeToUtf8(const lChar32 * s, int count)
     if (len <= 0)
       return lString8::empty_str;
     dst.append( len, ' ' );
-    lChar8 * buf = dst.modify();
-    {
-        lUInt32 ch;
-        while ((count--) > 0) {
-            ch = *s++;
-            if (!(ch & ~0x7F)) {
-                *buf++ = ( (lUInt8)ch );
-            } else if (!(ch & ~0x7FF)) {
-                *buf++ = ( (lUInt8) ( ((ch >> 6) & 0x1F) | 0xC0 ) );
-                *buf++ = ( (lUInt8) ( ((ch ) & 0x3F) | 0x80 ) );
-            } else if (!(ch & ~0xFFFF)) {
-                *buf++ = ( (lUInt8) ( ((ch >> 12) & 0x0F) | 0xE0 ) );
-                *buf++ = ( (lUInt8) ( ((ch >> 6) & 0x3F) | 0x80 ) );
-                *buf++ = ( (lUInt8) ( ((ch ) & 0x3F) | 0x80 ) );
-            } else if (!(ch & ~0x1FFFFF)) {
-                *buf++ = ( (lUInt8) ( ((ch >> 18) & 0x07) | 0xF0 ) );
-                *buf++ = ( (lUInt8) ( ((ch >> 12) & 0x3F) | 0x80 ) );
-                *buf++ = ( (lUInt8) ( ((ch >> 6) & 0x3F) | 0x80 ) );
-                *buf++ = ( (lUInt8) ( ((ch ) & 0x3F) | 0x80 ) );
-            } else {
-                // invalid codepoint
-                // In Unicode Standard codepoint must be in range U+0000 .. U+10FFFF
-                *buf++ = '?';
-            }
-        }
-    }
+    encodeUtf8( s, count, dst.modify() );
     return dst;
+}
+
+lString8 & lString8::assignUtf8(const lChar32 * str, size_type count)
+{
+    if (count < 0)
+        count = 0;
+    reset( count * 4 ); // (4 bytes at most per char)
+    lChar8 * end = encodeUtf8( str, count, pchunk->buf8 );
+    *end = 0;
+    pchunk->len = (size_type)(end - pchunk->buf8);
+    return *this;
 }
 
 lString8 UnicodeToUtf8( const lString32 & str )

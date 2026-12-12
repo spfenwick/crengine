@@ -62,6 +62,10 @@ private:
     bool    m_sorted;
     bool    m_changed;
 
+    // Items recently found by name: parsers keep asking for the same few names
+    enum { NAME_CACHE_SIZE = 64 };
+    const LDOMNameIdMapItem * m_name_cache[NAME_CACHE_SIZE];
+
     void    Sort();
 public:
     /// Main constructor
