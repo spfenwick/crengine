@@ -1004,7 +1004,8 @@ public:
 
     // Ensure this node has a ::first-line pseudo element with cloned children.
     // Called from initNodeRendMethod() after all boxing is complete.
-    void ensureFirstLine();
+    // Returns false if it has something to create, but can_create=false.
+    bool ensureFirstLine( bool can_create=true );
 
     /// Get the original node from a cloneNode element (for ::first-line)
     /// Returns NULL if this is not a cloneNode or if the original node cannot be found
@@ -2877,6 +2878,12 @@ public:
     int  getParsingDocFragmentIdx() const  { return _parsingDocFragmentIdx; }
 
 #if BUILD_LITE!=1
+    /// nodes which had their ::first-line not created by initNodeRendMethod() when
+    /// re-rendering, as this needs the stylesheets of their DocFragment
+    LVArray<lUInt32> _delayed_first_lines;
+    /// create them, with these stylesheets applied
+    void createDelayedFirstLines();
+
     lUInt32 getDocumentRenderingHash() { return _doc_rendering_hash; }
     void forceReinitStyles() {
         // Have the next render() do a full styles re-init (it drops the current
