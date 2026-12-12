@@ -762,7 +762,10 @@ static int firstOpenCacheCheck(const Options & o, const std::string & css, LVCol
             if (!view.LoadDocument(o.epub.c_str()))
                 return -1;
             ldomDocument * doc = view.getDocument();
-            bool from_cache = doc->hasCacheFile();
+            // As KOReader checks it (readerrolling.lua): a document loaded again (not from
+            // the cache) may also have a cache file, created while loading (ie. with large
+            // books, when storage chunks get swapped out), but it is stale.
+            bool from_cache = doc->hasCacheFile() && !doc->isCacheFileStale();
             if (with_partial && !from_cache && !doc->enablePartialRerendering(true))
                 return -1;
             if (with_partial && from_cache)
