@@ -1084,7 +1084,8 @@ public:
     bool initNodeFont(int docFragmentIdx=DOC_FRAGMENT_IDX_UNKNOWN);
     void initNodeStyle(int docFragmentIdx=DOC_FRAGMENT_IDX_UNKNOWN);
     /// init render method for this node only (children should already have rend method set)
-    void initNodeRendMethod();
+    /// (known_visible_parents=true: when the caller knows no parent is display:none)
+    void initNodeRendMethod( bool known_visible_parents=false );
     /// init render method for the whole subtree
     void initNodeRendMethodRecursive( LVHashTable<lUInt32, bool> * skip=NULL );
     /// init render method for the whole subtree
@@ -2738,6 +2739,7 @@ class ldomDocument : public lxmlDocBase
 {
     friend class ldomDocumentWriter;
     friend class ldomDocumentWriterFilter;
+    friend class ldomElementWriter;
 private:
     LVTocItem m_toc;
     LVPageMap m_pagemap;
@@ -2767,6 +2769,7 @@ private:
     bool _partial_first_render;
     void renderPartialFirst( LVRendPageList * pages, int y0, int width );
     int estimateFragmentChars( ldomNode * frag );
+    lString8 _loading_text; // ldomElementWriter's buffer for the text being added
     int  _partial_rerendering_usable_left_overflow;
     int  _partial_rerendering_usable_right_overflow;
     lUInt32 _partial_rerenderings_count;
@@ -3096,6 +3099,7 @@ class ldomElementWriter
 #endif
     bool _stylesheetIsSet;
     bool _bodyEnterCalled;
+    bool _visibleParents; // true if known that no parent is display:none
     int _pseudoElementAfterChildIndex;
     lUInt32 _flags;
     lUInt32 getFlags();
@@ -3267,6 +3271,8 @@ private:
     bool baseTagMet;
     int styleDetectionState;
     LVHashTable<lString32, lString32> pathSubstitutions;
+    lString32 lastHrefPath; // last href path found in pathSubstitutions, and its replacement
+    lString32 lastHrefReplacement;
 
     ldomNode * baseElement;
     ldomNode * lastBaseElement;
@@ -3292,6 +3298,7 @@ public:
     void addPathSubstitution( lString32 key, lString32 value )
     {
         pathSubstitutions.set(key, value);
+        lastHrefReplacement.clear();
     }
 
     bool hasMetBaseTag() { return baseTagMet; }

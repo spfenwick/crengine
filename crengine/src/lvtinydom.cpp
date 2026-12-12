@@ -6637,7 +6637,7 @@ static bool IS_FIRST_BODY = false;
 
 ldomElementWriter::ldomElementWriter(ldomDocument * document, lUInt16 nsid, lUInt16 id, ldomElementWriter * parent, bool insert_before_last_child)
     : _parent(parent), _document(document), _tocItem(NULL), _isBlock(true), _isSection(false),
-      _stylesheetIsSet(false), _bodyEnterCalled(false), _pseudoElementAfterChildIndex(-1)
+      _stylesheetIsSet(false), _bodyEnterCalled(false), _visibleParents(false), _pseudoElementAfterChildIndex(-1)
 {
     //logfile << "{c";
     _typeDef = _document->getElementTypePtr( id );
@@ -6872,6 +6872,11 @@ void ldomElementWriter::onBodyEnter()
             }
         }
         _isBlock = isBlockNode(_element);
+        // Parents have their final style when we enter their children: remember if they are
+        // all visible, so initNodeRendMethod() doesn't have to check them for each element.
+        // (The root node has no display of its own.)
+        _visibleParents = _parent && ( !_parent->_parent
+                            || (_parent->_visibleParents && _parent->_element->getStyle()->display != css_d_none) );
         // If initNodeStyle() has set "white-space: pre" or alike, update _flags
         if ( _element->getStyle()->white_space >= css_ws_pre_line) {
             _flags |= TXTFLG_PRE;
@@ -8131,7 +8136,7 @@ bool ldomNode::isEmbeddedBlockBoxingInlineBox(bool inline_box_checks_done) const
     return false;
 }
 
-void ldomNode::initNodeRendMethod()
+void ldomNode::initNodeRendMethod( bool known_visible_parents )
 {
     // This method is called when re-rendering, but also while
     // initially loading a document.
@@ -8208,7 +8213,8 @@ void ldomNode::initNodeRendMethod()
         recurseElements( resetRendMethodToInvisible );
     }
 
-    if ( hasInvisibleParent(this) ) { // (should be named isInvisibleOrHasInvisibleParent())
+    if ( d==css_d_none || ( !known_visible_parents && hasInvisibleParent(this) ) ) {
+        // (hasInvisibleParent() should be named isInvisibleOrHasInvisibleParent())
         // Note: we could avoid that up-to-root-node walk for each node
         // by inheriting css_d_none in setNodeStyle(), and just using
         // "if ( d==css_d_none )" instead of hasInvisibleParent(this).
@@ -9628,7 +9634,7 @@ void ldomElementWriter::onBodyExit()
 //        //CRLog::error("style not initialized for element 0x%04x %s path %s", _element->getDataIndex(), LCSTR(_element->getNodeName()), LCSTR(path));
 //        crFatalError();
 //    }
-    _element->initNodeRendMethod();
+    _element->initNodeRendMethod( _visibleParents );
 
     if ( _stylesheetIsSet )
         _document->getStyleSheet()->pop();
@@ -9654,8 +9660,11 @@ void ldomElementWriter::onText( const lChar32 * text, int len, lUInt32, bool ins
             }
             _stripLeadingNewlineChar = false; // we won't need to care further
         }
-        lString8 s8 = UnicodeToUtf8(text, len);
-        _element->insertChildText(s8, insert_before_last_child);
+#if BUILD_LITE==1
+        _element->insertChildText(UnicodeToUtf8(text, len), insert_before_last_child);
+#else
+        _element->insertChildText(_document->_loading_text.assignUtf8(text, len), insert_before_last_child);
+#endif
     }
     //logfile << "}";
 }
@@ -10014,6 +10023,7 @@ ldomDocumentWriter::~ldomDocumentWriter()
     while (_currNode)
         _currNode = pop( _currNode, _currNode->getElement()->getNodeId() );
 #if BUILD_LITE!=1
+    _document->_loading_text.clear();
     if ( _document->isDefStyleSet() ) {
         if ( _popStyleOnFinish )
             // pop any added styles to the original stylesheet so we get
@@ -17226,19 +17236,20 @@ lString32 ldomDocumentFragmentWriter::convertHref( lString32 href )
         p = codeBasePrefix;
     }
     else {
-        lString32 replacement = pathSubstitutions.get(LVCombinePaths(codeBase, p));
-        //CRLog::trace("href %s -> %s", LCSTR(p), LCSTR(replacement));
-        if ( !replacement.empty() )
-            p = replacement;
-        else {
-            // Try again after DecodeHTMLUrlString()
-            p = DecodeHTMLUrlString(p);
-            replacement = pathSubstitutions.get(LVCombinePaths(codeBase, p));
-            if ( !replacement.empty() )
-                p = replacement;
-            else
-                return LVCombinePaths(codeBase, href);
+        // Consecutive links often target the same file (ie. footnotes)
+        if ( lastHrefReplacement.empty() || p != lastHrefPath ) {
+            lString32 replacement = pathSubstitutions.get(LVCombinePaths(codeBase, p));
+            //CRLog::trace("href %s -> %s", LCSTR(p), LCSTR(replacement));
+            if ( replacement.empty() ) {
+                // Try again after DecodeHTMLUrlString()
+                replacement = pathSubstitutions.get(LVCombinePaths(codeBase, DecodeHTMLUrlString(p)));
+                if ( replacement.empty() )
+                    return LVCombinePaths(codeBase, href);
+            }
+            lastHrefPath = p;
+            lastHrefReplacement = replacement;
         }
+        p = lastHrefReplacement;
         //else
         //    p = codeBasePrefix;
         //p = LVCombinePaths( codeBase, p ); // relative to absolute path
@@ -17256,6 +17267,7 @@ lString32 ldomDocumentFragmentWriter::convertHref( lString32 href )
 void ldomDocumentFragmentWriter::setCodeBase( lString32 fileName )
 {
     filePathName = fileName;
+    lastHrefReplacement.clear();
     codeBasePrefix = pathSubstitutions.get(fileName);
     codeBase = LVExtractPath(filePathName);
     if ( codeBasePrefix.empty() ) {
