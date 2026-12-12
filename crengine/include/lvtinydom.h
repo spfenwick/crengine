@@ -2770,7 +2770,21 @@ private:
     int  _partial_rerendering_usable_right_overflow;
     lUInt32 _partial_rerenderings_count;
     lUInt32 _partial_rerendering_fake_node_style_hash;
-    // mapping of DocFragment node dataIndex to the _doc_rendering_hash that this docFragment is currently rendered for
+    // Identifies the current rendering in the partial rerendering bookkeeping below. A new
+    // one is taken each time the rendering context is updated (see updateRenderContext()).
+    // Unlike _doc_rendering_hash, it is never reused: when going back to previous settings
+    // (ie. rotating back), _doc_rendering_hash comes back too, but things done since for
+    // other settings may have changed what was saved (in-page footnotes laid out on their
+    // own overwrite the saved layout of their DocFragment's footnotes, and change the
+    // layout of their node in it).
+    lUInt32 _partial_rendering_id;
+    lUInt32 _partial_rendering_id_counter;
+    void newPartialRenderingId() {
+        _partial_rendering_id = ++_partial_rendering_id_counter;
+        if ( _partial_rendering_id == 0 ) // 0 means "none"
+            _partial_rendering_id = ++_partial_rendering_id_counter;
+    }
+    // mapping of DocFragment node dataIndex to the _partial_rendering_id that this docFragment is currently rendered for
     LVHashTable<lUInt32, lUInt32> _rendered_fragments;
     LVRendPageList * _doc_pages; // pointer to LVDocView's m_pages
     // In-page footnotes content met when partially rerendering a DocFragment, or
@@ -2778,19 +2792,19 @@ private:
     // linking to them.
     struct PartialFootNote {
         lUInt32 node_index;          // footnote node (with -cr-hint: footnote-inpage)
-        lUInt32 rendering_hash;      // _doc_rendering_hash it was rendered for
+        lUInt32 rendering_id;        // _partial_rendering_id it was rendered for
         LVArray<int> starts;         // lines, with start relative to the footnote node top
         LVArray<int> heights;
         LVArray<int> flags;
     };
     LVHashTable<lString32, PartialFootNote *> _partial_footnotes;
     // Footnote nodes laid out on their own (their DocFragment not being rerendered):
-    // node data index => x of their parent content box, rendering hash
+    // node data index => x of their parent content box, _partial_rendering_id
     struct StandaloneFootNote {
         int parent_content_x;
-        lUInt32 rendering_hash;
-        StandaloneFootNote() : parent_content_x(0), rendering_hash(0) {}
-        StandaloneFootNote(int x, lUInt32 h) : parent_content_x(x), rendering_hash(h) {}
+        lUInt32 rendering_id;
+        StandaloneFootNote() : parent_content_x(0), rendering_id(0) {}
+        StandaloneFootNote(int x, lUInt32 id) : parent_content_x(x), rendering_id(id) {}
     };
     LVHashTable<lUInt32, StandaloneFootNote> _standalone_footnotes;
     // Per DocFragment (by data index), for the rendering it was partially rendered for:
@@ -2798,10 +2812,10 @@ private:
     // node-relative), to be carried to the next DocFragment's first page, and the
     // signature of the footnotes it got carried in from the previous one.
     struct FragmentFootNotes {
-        lUInt32 rendering_hash;
+        lUInt32 rendering_id;
         LVArray<LVPageFootNoteInfo> leftover;
         lUInt32 carried_signature;
-        FragmentFootNotes() : rendering_hash(0), carried_signature(0) {}
+        FragmentFootNotes() : rendering_id(0), carried_signature(0) {}
     };
     LVHashTable<lUInt32, FragmentFootNotes *> _fragment_footnotes;
     void clearPartialFootNotes();
