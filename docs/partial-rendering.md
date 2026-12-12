@@ -50,27 +50,35 @@ Cache file handling:
   before such a first rendering (when the document is large enough to be
   cached); without one, a full rendering is done and partial rerendering stays
   disabled.
-- Until a full rendering is done (`isPartialFirstRender()`), the cache file
-  holds the DOM, an empty page list and an invalid rendering hash. A document
-  opened from it is considered not rendered, and gets a partial first
-  rendering again (or a full one).
+- Until a full rendering is done (`isPartialFirstRender()`), nothing is saved
+  to it (see below): it exists, but holds nothing valid.
 - Disabling partial rerendering after a partial first rendering requests a
   full rendering (`enablePartialRerendering(false)` returns true).
 
-### Keeping the background full rendering's cache file (`f367b491`)
+### What is saved to the cache file, and when
 
-After a partial first rendering the cache file stayed stale until closing,
-when the main process saved the DOM with an invalid rendering hash. When the
-full rendering was done in a forked process that saved the cache file, the
-main process then overwrote it as it closed the document for the reload: the
-book was reopened with a partial first rendering again, and never got a full
-one.
+After a partial first rendering, everything needed to draw is in memory: the
+DOM is not saved, as compressing and writing it delays the first page (by 2.2s
+for a large book on a reMarkable). The cache file is saved once a full
+rendering has been done. When that is in a forked process (as KOReader does),
+this process saves all of it, DOM included, and the main process must not
+write over it:
 
-- `LVDocView::Render()` now saves the DOM to the cache file right after a
-  partial first rendering (moving that cost from closing to opening).
+- `LVDocView::Render()` only creates the cache file. This has to be done before
+  forking: the index of the cache directory is kept in memory, and the main
+  process would not find a cache file created by the forked one.
+- `render()` flushes the pending writes to it (its header) after the partial
+  first rendering. They would otherwise be flushed when closing, and mark the
+  cache file saved by the forked process as dirty.
 - `ldomDocument::updateMap()` does not update the cache file while in a
-  partial first rendering: the DOM is already saved, and the rendering is not
-  worth saving.
+  partial first rendering.
+
+When a document is opened from a cache file, `enablePartialRerendering(true)`
+does nothing until `render()` has checked that the cached rendering is valid
+for the current settings. If it isn't, a full rendering is done.
+
+Cache files are compressed with zstd level 1 (was 3): twice as fast on a
+reMarkable (1.4s instead of 2.4s to save a large book), for a 3% larger file.
 
 ### In-page footnotes
 
@@ -162,7 +170,8 @@ is done in `ReaderRolling`:
 
 If the cache file already holds a full rendering for the current settings,
 crengine uses it, and enabling partial rerendering before rendering changes
-nothing.
+nothing: call `enablePartialRerendering(true)` again after rendering, for later
+setting changes to be partially rendered.
 
 ## How it was checked
 
@@ -176,8 +185,7 @@ compares each page (content range, footnotes, pixels) with a full rendering;
 (full featured) flags don't show.
 
 Measured in the KOReader emulator (desktop, 1072x1448, a large EPUB): opening
-with a partial first rendering took 0.07s (0.32-0.37s once the DOM is saved
-at that time), against 1.93s for a full rendering; the estimated page count
+with a partial first rendering took 0.07s, against 1.93s for a full rendering; the estimated page count
 was 1053 for 933 real pages.
 
 ## Limitations
@@ -230,14 +238,8 @@ was 1053 for 933 real pages.
 - Page count, page numbers, positions and ToC page numbers are estimates until
   the full rendering. With a full rendering done in the background, they
   change when the book is reloaded from it.
-- The DOM is saved to the cache file at opening: about 0.25s on desktop for a
-  large book, more on an e-reader (without partial first rendering, this is
-  done when closing).
-- If the main process writes to the cache file after the background rendering
-  has saved it (eg. a modified storage chunk swapped out to it while closing),
-  the cache file is marked dirty, and is ignored at the next opening: the book
-  is then loaded and parsed again. Nothing is shown wrongly, but opening is
-  slower that time.
-- A book closed before the background full rendering completes gets a partial
-  first rendering again at its next opening (from the DOM in the cache file),
-  and another background rendering.
+- A book closed before the background full rendering is saved is loaded and
+  parsed again at its next opening, with a partial first rendering and another
+  background rendering.
+- A book opened from a cache file made with other settings gets a full
+  rendering, not a partial first one.

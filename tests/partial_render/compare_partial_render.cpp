@@ -36,6 +36,7 @@
 #include <vector>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static const int VISIT_LAST = -2; // --visit last
@@ -721,54 +722,133 @@ static int timeFirstPage(const Options & o, const std::string & css) {
     return 0;
 }
 
-// After a partial first open: close the book (which saves the cache file), then
-// reopen it from the cache, with and without partial rerendering enabled, and
-// compare with the full rendering. Returns the number of differences, -1 on error.
+// After a partial first open, close the book and reopen it, with and without partial
+// rerendering enabled, and compare with the full rendering. Done three times:
+// - closing right away: nothing is saved while only partially rendered, so the book
+//   must not be reopened from the cache file (and is loaded again);
+// - doing a full rendering before closing: the book must be reopened from the cache
+//   file, with that full rendering;
+// - doing that full rendering in a forked process, which saves the cache file, before
+//   closing without it in the main process (as KOReader does): same expectation, the
+//   main process must not write over the cache file when closing.
+// Then reopen it from the cache file with another font size, enabling partial rerendering
+// before rendering: the cached rendering must not be used.
+// Returns the number of differences, -1 on error.
 static int firstOpenCacheCheck(const Options & o, const std::string & css, LVColorDrawBuf & buf,
                                const std::vector<PageRec> & full) {
-    ldomDocCache::clear();
-    {
-        LVDocView view(32);
-        setupView(view, o, css, o.from_font);
-        if (!view.LoadDocument(o.epub.c_str()))
-            return -1;
-        if (!view.getDocument()->enablePartialRerendering(true))
-            return -1;
-        view.checkRender();
-        buf.Clear(0xFFFFFF);
-        view.Draw(buf, false);
-        view.close();
-    }
     int total = 0;
-    for (int with_partial = 1; with_partial >= 0; with_partial--) {
+    enum { NO_FULL, FULL, FULL_IN_FORK };
+    for (int full_before_close = NO_FULL; full_before_close <= FULL_IN_FORK; full_before_close++) {
+        ldomDocCache::clear();
+        {
+            LVDocView view(32);
+            setupView(view, o, css, o.from_font);
+            if (!view.LoadDocument(o.epub.c_str()))
+                return -1;
+            if (!view.getDocument()->enablePartialRerendering(true))
+                return -1;
+            view.checkRender();
+            buf.Clear(0xFFFFFF);
+            view.Draw(buf, false);
+            pid_t child = 0;
+            if (full_before_close == FULL_IN_FORK) {
+                fflush(stdout);
+                child = fork();
+                if (child < 0)
+                    return -1;
+            }
+            if (full_before_close && child == 0) {
+                // Disabling partial rerendering after a partial first rendering asks for a full one
+                bool ok = view.getDocument()->enablePartialRerendering(false);
+                if (ok) {
+                    view.requestRender();
+                    view.checkRender();
+                    ok = !view.getDocument()->isPartialFirstRender();
+                }
+                if (full_before_close == FULL_IN_FORK) {
+                    if (ok)
+                        view.close(); // saves the cache file
+                    _exit(ok ? 0 : 1);
+                }
+                if (!ok)
+                    return -1;
+            }
+            if (child > 0) {
+                int status;
+                if (waitpid(child, &status, 0) != child || status != 0)
+                    return -1;
+            }
+            view.close();
+        }
+        printf("closed after a partial first open%s:\n",
+               full_before_close == FULL_IN_FORK ? " and a full rendering in a forked process" :
+               full_before_close ? " and a full rendering" : "");
+        for (int with_partial = 1; with_partial >= 0; with_partial--) {
+            LVDocView view(32);
+            setupView(view, o, css, o.from_font);
+            if (!view.LoadDocument(o.epub.c_str()))
+                return -1;
+            ldomDocument * doc = view.getDocument();
+            // As KOReader checks it (readerrolling.lua): a document loaded again (not from
+            // the cache) may also have a cache file, created while loading (ie. with large
+            // books, when storage chunks get swapped out), but it is stale.
+            bool from_cache = doc->hasCacheFile() && !doc->isCacheFileStale();
+            if (with_partial && !from_cache && !doc->enablePartialRerendering(true))
+                return -1;
+            if (with_partial && from_cache)
+                doc->enablePartialRerendering(true); // (with a valid rendering in the cache: no effect)
+            view.checkRender();
+            bool partial_first = doc->isPartialFirstRender();
+            std::vector<PageRec> pages;
+            if (with_partial) {
+                std::vector<DrawRec> draws;
+                if (visitAll(view, buf, o, draws) < 0)
+                    return -1;
+            }
+            if (!capturePages(view, buf, pages, o, with_partial ? "reopen-partial" : "reopen-full"))
+                return -1;
+            printf("reopen %s partial rerendering: from cache %s, partial first rendering %s\n",
+                   with_partial ? "with" : "without", from_cache ? "yes" : "no", partial_first ? "yes" : "no");
+            bool expected_from_cache = full_before_close != NO_FULL;
+            bool expected_partial_first = with_partial && !full_before_close;
+            if (from_cache != expected_from_cache || partial_first != expected_partial_first) {
+                printf("  => unexpected\n");
+                total++;
+            }
+            int d = comparePages(with_partial ? "reopen-partial" : "reopen-full", pages, "full", full, o, false);
+            printf("  => %d differing page(s) with the full rendering\n", d);
+            total += d;
+        }
+    }
+    std::vector<PageRec> reopened, loaded;
+    for (int from_cache = 1; from_cache >= 0; from_cache--) {
+        if (!from_cache)
+            ldomDocCache::clear();
         LVDocView view(32);
-        setupView(view, o, css, o.from_font);
+        setupView(view, o, css, o.from_font + 6);
         if (!view.LoadDocument(o.epub.c_str()))
             return -1;
         ldomDocument * doc = view.getDocument();
-        bool from_cache = doc->hasCacheFile();
-        if (with_partial && !doc->enablePartialRerendering(true))
-            return -1;
+        if (from_cache) {
+            if (!doc->hasCacheFile() || doc->isCacheFileStale()) {
+                printf("reopen with another font size: not from cache\n  => unexpected\n");
+                total++;
+            }
+            doc->enablePartialRerendering(true);
+        }
         view.checkRender();
-        bool partial_first = doc->isPartialFirstRender();
-        std::vector<PageRec> pages;
-        if (with_partial) {
+        if (from_cache) {
             std::vector<DrawRec> draws;
             if (visitAll(view, buf, o, draws) < 0)
                 return -1;
         }
-        if (!capturePages(view, buf, pages, o, with_partial ? "reopen-partial" : "reopen-full"))
+        if (!capturePages(view, buf, from_cache ? reopened : loaded, o, from_cache ? "reopen-font" : "load-font"))
             return -1;
-        printf("reopen %s partial rerendering: from cache %s, partial first rendering %s\n",
-               with_partial ? "with" : "without", from_cache ? "yes" : "no", partial_first ? "yes" : "no");
-        if (!from_cache || partial_first != (bool)with_partial) {
-            printf("  => unexpected\n");
-            total++;
-        }
-        int d = comparePages(with_partial ? "reopen-partial" : "reopen-full", pages, "full", full, o, false);
-        printf("  => %d differing page(s) with the full rendering\n", d);
-        total += d;
     }
+    int d = comparePages("reopen-font", reopened, "load-font", loaded, o, false);
+    printf("reopen from cache with another font size (%d -> %d), with partial rerendering:\n"
+           "  => %d differing page(s) with the full rendering\n", o.from_font, o.from_font + 6, d);
+    total += d;
     return total;
 }
 

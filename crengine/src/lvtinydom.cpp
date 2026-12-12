@@ -1327,7 +1327,11 @@ bool CacheFile::allocCompRess(void)
 
     // Parameters are sticky
     // NOTE: ZSTD_CLEVEL_DEFAULT is currently 3, sane range is 1-19
-    ZSTD_CCtx_setParameter(_comp_ress->cctx, ZSTD_c_compressionLevel, ZSTD_CLEVEL_DEFAULT);
+    // Level 1: on a slow device (reMarkable), it compresses twice as fast as level 3
+    // (cache saving of a large book 2.4s -> 1.4s), for a ~3% larger cache file, and
+    // no change in loading time. Negative (faster) levels gain little more, as the
+    // larger files they make take longer to write.
+    ZSTD_CCtx_setParameter(_comp_ress->cctx, ZSTD_c_compressionLevel, 1);
     // This would be redundant with CRe's own calcHash, AFAICT?
     //ZSTD_CCtx_setParameter(_comp_ress->cctx, ZSTD_c_checksumFlag, 1);
 
@@ -5420,8 +5424,11 @@ bool ldomDocument::enablePartialRerendering( bool enable ) {
         // and do a full rendering if there is none.)
         _partial_rerendering_enabled = true;
     }
-    else if ( enable && !_partial_rerendering_enabled && canBePartiallyRerendered() && _rendered ) {
+    else if ( enable && !_partial_rerendering_enabled && canBePartiallyRerendered() && _rendered && !_just_rendered_from_cache ) {
         // This needs to be called after the document has been fully rendered once.
+        // (Not if just opened from a cache file: render() has yet to check that its rendering
+        // is valid for the current settings, and updating the hashes below would have it
+        // accepted even if it isn't. This can be called again after render().)
         _partial_rerendering_enabled = true;
         // Remember _nodeStyleHash as it was before enabling partial rendering, and keep using it.
         // If no rendering setting has changed (no partial rerendering needed), ldomDocument::render()
@@ -6110,7 +6117,7 @@ void ldomDocument::renderPartialFirst( LVRendPageList * pages, int y0, int width
     }
     _rendered = true;
     _partial_first_render = true;
-    setCacheFileStale(true); // the DOM should be saved (with an invalid rendering hash)
+    setCacheFileStale(true); // to be saved once a full rendering is done (see updateMap())
     // An empty page list, as the cache file is expected to have one
     _pagesData.reset();
     {
@@ -6169,6 +6176,14 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
             if ( showCover )
                 pages->add( new LVRendPageInfo( _page_height ) );
             renderPartialFirst( pages, y0, width );
+            {
+                // Flush any pending write to the cache file (at least its header, if it has just
+                // been created): we don't save to it while in a partial first rendering, so it
+                // would otherwise only be flushed at document close time, over the cache file
+                // that a full rendering in a forked process may have saved in the meantime.
+                CRTimerUtil infinite;
+                _cacheFile->flush(false, infinite);
+            }
             if ( callback ) {
                 callback->OnFormatStart();
                 callback->OnFormatEnd();
@@ -6204,8 +6219,8 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
             // Be sure we don't save a cache with partial rendering stuff: any previous cache (even
             // the one we opened from) will be fine if we are going to reload from it: the DOM will
             // be available, and if the rendering hash doesn't match, a full rerendering will be made.
-            // (Not if we were opened with a partial rendering: the cache may not hold the DOM
-            // yet. It is saved with an invalid rendering hash, see saveChanges().)
+            // (Not if we were opened with a partial rendering: the cache file doesn't hold the
+            // DOM yet, it will be saved once a full rendering is done, see updateMap().)
             if ( !_partial_first_render )
                 setCacheFileStale(false);
 
@@ -19696,11 +19711,12 @@ ContinuousOperationResult ldomDocument::updateMap(CRTimerUtil & maxTime, LVDocVi
     }
 
     if ( _partial_first_render ) {
-        // The DOM was saved just after the partial first rendering (see LVDocView::Render()),
-        // and the rendering is not worth saving (and can't be loaded). Don't update the cache
-        // file: a full rendering may have been done in a forked process and saved to it, that
-        // we would overwrite. (If we have written to it in the meantime, it is marked dirty,
-        // and will be ignored at next loading.)
+        // Only placeholders, or DocFragments rendered when drawn: not worth saving (and the
+        // DOM is not saved either, for a quicker first page). Don't update the cache file:
+        // a full rendering may have been done in a forked process (as KOReader does) and
+        // saved to it, that we would overwrite. (If no full rendering is done before closing,
+        // the cache file holds nothing valid, and the book is loaded again at next opening.)
+        // Pending writes have been flushed in render(), so closing won't write over it either.
         CRLog::info("Partial first rendering, cache file not updated");
         return CR_DONE;
     }

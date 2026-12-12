@@ -92,12 +92,21 @@ give the same rendering hash.
 With `--first-open`, partial rerendering is enabled before the book's first
 rendering: crengine then only lays out placeholders (an estimated height and
 pages for each DocFragment), and renders each DocFragment when it is drawn.
-The pages are compared with a full rendering as above. A cache check follows:
-the book is closed after a partial first open (saving the cache file), then
-reopened from the cache with partial rerendering enabled (expected: a partial
-first rendering again) and without (expected: a full rendering), and compared
-with the full rendering. With `--to-font`, the first page is drawn, then the
-font size is changed.
+The pages are compared with a full rendering as above. With `--to-font`, the
+first page is drawn, then the font size is changed.
+
+A cache check follows: the book is closed after a partial first open, then
+reopened with and without partial rerendering enabled, and compared with the
+full rendering. This is done when closing:
+
+- right away: nothing is saved, so the book must be loaded again;
+- after a full rendering: the book must be reopened from the cache file;
+- after a full rendering in a forked process, which saves the cache file (as
+  KOReader does): the same, the main process must not write over it.
+
+The book is then reopened from the cache file with another font size, with
+partial rerendering enabled before rendering: the cached rendering must not be
+used.
 
 With `--time-first-page`, `--first-open` times opening the book with no cache:
 parsing, the first rendering (placeholders only, or full) and going to and
