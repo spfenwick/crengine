@@ -115,6 +115,9 @@ extern const int gDOMVersionCurrent;
 #define DOC_PROP_FILE_CRC32      "doc.file.crc32"
 #define DOC_PROP_CODE_BASE       "doc.file.code.base"
 #define DOC_PROP_COVER_FILE      "doc.cover.file"
+// Content counts of each DocFragment, for the partial first rendering estimates
+// (internal, see ldomDocument::renderPartialFirst())
+#define DOC_PROP_FRAGMENTS_COUNTS "doc.fragments.counts"
 
 #define DEF_SPACE_WIDTH_SCALE_PERCENT 100
 #define DEF_MIN_SPACE_CONDENSING_PERCENT 50
@@ -2724,6 +2727,7 @@ class ldomDocument : public lxmlDocBase
 {
     friend class ldomDocumentWriter;
     friend class ldomDocumentWriterFilter;
+    friend class ldomElementWriter;
 private:
     LVTocItem m_toc;
     LVPageMap m_pagemap;
@@ -2751,6 +2755,14 @@ private:
     // been done since: the cache file must then not claim a valid rendering.
     bool _partial_first_render;
     void renderPartialFirst( LVRendPageList * pages, int y0, int width );
+    // What the partial first rendering estimates DocFragments heights from: their counts
+    // of text characters, final blocks and images, gathered while loading by
+    // ldomElementWriter (for the DocFragment being loaded), and saved in a document
+    // property (kept in the cache file) when done (see ~ldomDocumentWriter()).
+    lUInt32 _loading_frag_chars;
+    lUInt32 _loading_frag_blocks;
+    lUInt32 _loading_frag_images;
+    lString8 _loading_frags_counts; // "index,chars,blocks,images;" for each DocFragment loaded
     int  _partial_rerendering_usable_left_overflow;
     int  _partial_rerendering_usable_right_overflow;
     lUInt32 _partial_rerenderings_count;
