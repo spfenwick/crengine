@@ -1546,8 +1546,9 @@ public:
         // (We're keeping the .push() / .pop() where they were, just in case, but
         // they are now useless, saving & restoring an empty _stylesheet. The
         // existing comments around these places may no longer be relevant.)
-        _ua_stylesheet.apply( element, pstyle );
-        _stylesheet.apply( element, pstyle );
+        LVCssMatchKey key( element );
+        _ua_stylesheet.apply( element, pstyle, &key );
+        _stylesheet.apply( element, pstyle, &key );
     }
 #endif
 

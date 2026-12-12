@@ -178,6 +178,11 @@ public:
     bool checkNextRules( const ldomNode * node, bool allow_cache=true ) const;
     /// Some selector rule types do the full rules chain check themselves
     bool isFullChecking() const { return _type == cssrt_ancessor || _type == cssrt_predsibling; }
+    bool isCombinator() const { return _type >= cssrt_parent && _type <= cssrt_predsibling; }
+    /// true if the result of check() only depends on what LVCssMatchKey holds
+    bool dependsOnlyOnMatchKey() const;
+    /// true if this rule needs an attribute that the node doesn't have
+    bool isMissingAttribute( const ldomNode * node ) const;
     lUInt32 getHash() const;
     lUInt32 getWeight() const;
 };
@@ -214,13 +219,18 @@ public:
     bool getRequiredClassHash(lUInt32 & hash) const;
     /// Fail-fast check: false if the node's class names rule out a match
     bool quickClassCheck(const lUInt32 *classHashes, size_t size) const;
+    /// Check if this selector may match nodes having the same LVCssMatchKey as the
+    /// provided one: false if it never does. If true, needs_check is set to false if
+    /// it matches all of them, or true if check() has to be done on each of them.
+    bool mayMatchSameKey( const ldomNode * node, bool & needs_check ) const;
     void applyToPseudoElement( const ldomNode * node, css_style_rec_t * style ) const;
-    void apply( const ldomNode * node, css_style_rec_t * style ) const
+    /// (needs_check=false: when the caller knows that this selector matches this node)
+    void apply( const ldomNode * node, css_style_rec_t * style, bool needs_check=true ) const
     {
         if ( _is_presentational_hint && STYLE_HAS_CR_HINT(style, NO_PRESENTATIONAL_CSS) ) {
             return;
         }
-        if (check( node )) {
+        if (!needs_check || check( node )) {
             if ( _pseudo_elem > 0 ) {
                 applyToPseudoElement(node, style);
             }
@@ -306,6 +316,62 @@ public:
     };
 };
 
+/// What most selectors depend on when checked against an element: for this element and
+/// each of its ancestors (ignoring boxing elements) up to its DocFragment, the element
+/// name, the class attribute value, and the names of the other attributes.
+/// Elements with the same key are matched by the same selectors, except for those that
+/// check attribute values, siblings or pseudo classes.
+class LVCssMatchKey {
+    enum { MAX_LENGTH = 128 };
+    lUInt32 _data[MAX_LENGTH];
+    int _length; // 0 if not usable
+    lUInt32 _hash;
+public:
+    explicit LVCssMatchKey( const ldomNode * node );
+    /// false with elements that are not to be matched this way (internal elements
+    /// added by crengine, or with too many ancestors or attributes)
+    bool isUsable() const { return _length > 0; }
+    const lUInt32 * getData() const { return _data; }
+    int getLength() const { return _length; }
+    lUInt32 getHash() const { return _hash; }
+};
+
+/// Remembers, for each LVCssMatchKey met, the selectors of a stylesheet that match (or
+/// may match, and need to be checked), in the order they should be applied.
+class LVCssMatchCache {
+public:
+    struct Match {
+        const LVCssSelector * selector;
+        bool needs_check;
+    };
+private:
+    enum { NB_BUCKETS = 1024, MAX_ENTRIES = 4096 };
+    struct Entry {
+        lUInt32 hash;
+        int key_start;
+        int key_length;
+        int matches_start;
+        int matches_count;
+        int next; // index of next entry in the same bucket, or -1
+    };
+    LVArray<int> _buckets; // index of first entry, or -1
+    LVArray<Entry> _entries;
+    LVArray<lUInt32> _keys;
+    LVArray<Match> _matches;
+public:
+    LVCssMatchCache() { }
+    // Never copied: it points to its owner's selectors
+    LVCssMatchCache( const LVCssMatchCache & ) { }
+    LVCssMatchCache & operator=( const LVCssMatchCache & ) { clear(); return *this; }
+    void clear();
+    int length() const { return _entries.length(); }
+    /// returns false if this key is not known
+    bool find( const LVCssMatchKey & key, const Match * & matches, int & count ) const;
+    /// add a key: its matches are then to be added with addMatch()
+    void add( const LVCssMatchKey & key );
+    void addMatch( const LVCssSelector * selector, bool needs_check );
+};
+
 class LVStyleSheet {
 public:
     // @font-face declaration stored so that the stylesheet cache can replay
@@ -334,6 +400,13 @@ private:
     // that whole chain for each element is costly with large book stylesheets.
     // Built when first needed: it must be invalidated when _selectors change.
     mutable LVCssSelectorClassIndex _class_index;
+    // Selectors matching the elements already met: most elements in a book are similar
+    // to others. To be cleared when _selectors change.
+    mutable LVCssMatchCache _match_cache;
+    void selectorsChanged() {
+        _class_index.invalidate();
+        _match_cache.clear();
+    }
     LVPtrVector <LVCssSelector> * dup()
     {
         LVPtrVector <LVCssSelector> * res = new LVPtrVector <LVCssSelector>();
@@ -349,6 +422,8 @@ private:
     }
 
     void set(LVPtrVector<LVCssSelector> & v );
+    /// (for debugging LVCssMatchCache)
+    void checkMatches( const ldomNode * node, const LVCssMatchCache::Match * matches, int count ) const;
 
     LVArray<LVFontFaceDecl> _fontFaceDecls;
     // Off by default. Two distinct consumers opt a given LVStyleSheet
@@ -406,7 +481,7 @@ public:
         _selector_count = 0;
         _selector_count_stack.clear();
         _selectors.clear();
-        _class_index.invalidate();
+        selectorsChanged();
         _stack.clear();
         _fontFaceDecls.clear();
     }
@@ -423,8 +498,9 @@ public:
         const char * s = str;
         return parseAndAdvance(s, useragent_sheet, codeBase);
     }
-    /// apply stylesheet to node style
-    void apply( const ldomNode * node, css_style_rec_t * style ) const;
+    /// apply stylesheet to node style (if key provided, it must be this node's one, and
+    /// is used to not check again selectors already checked against similar nodes)
+    void apply( const ldomNode * node, css_style_rec_t * style, const LVCssMatchKey * key=NULL ) const;
     /// calculate hash
     lUInt32 getHash() const;
     void merge(const LVStyleSheet &other);
