@@ -225,6 +225,16 @@ static std::string readFile(const std::string & path) {
     return s;
 }
 
+// Read a stylesheet as KOReader does (cre.cpp's setStyleSheet()): with LVLoadStylesheetFile(),
+// which resolves an @import relative to the file (cr3gui/data/epub.css imports html5.css, which
+// has DocFragment { page-break-before: always }). Empty if it can't be read.
+static std::string readStylesheet(const std::string & path) {
+    lString8 css;
+    if (!LVLoadStylesheetFile(Utf8ToUnicode(path.c_str()), css))
+        return std::string();
+    return std::string(css.c_str(), css.length());
+}
+
 static void removeDirContents(const std::string & dir) {
     DIR * d = opendir(dir.c_str());
     if (!d) return;
@@ -799,13 +809,13 @@ int main(int argc, char ** argv) {
             return 2;
         }
     }
-    std::string css = readFile(o.css_file);
+    std::string css = readStylesheet(o.css_file);
     if (css.empty()) {
         fprintf(stderr, "cannot read stylesheet %s\n", o.css_file.c_str());
         return 2;
     }
     for (auto & f : o.extra_css) {
-        std::string extra = readFile(f);
+        std::string extra = readStylesheet(f);
         if (extra.empty()) {
             fprintf(stderr, "cannot read stylesheet %s\n", f.c_str());
             return 2;
