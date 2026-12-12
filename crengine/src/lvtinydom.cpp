@@ -1327,7 +1327,11 @@ bool CacheFile::allocCompRess(void)
 
     // Parameters are sticky
     // NOTE: ZSTD_CLEVEL_DEFAULT is currently 3, sane range is 1-19
-    ZSTD_CCtx_setParameter(_comp_ress->cctx, ZSTD_c_compressionLevel, ZSTD_CLEVEL_DEFAULT);
+    // Level 1: on a slow device (reMarkable), it compresses twice as fast as level 3
+    // (cache saving of a large book 2.4s -> 1.4s), for a ~3% larger cache file, and
+    // no change in loading time. Negative (faster) levels gain little more, as the
+    // larger files they make take longer to write.
+    ZSTD_CCtx_setParameter(_comp_ress->cctx, ZSTD_c_compressionLevel, 1);
     // This would be redundant with CRe's own calcHash, AFAICT?
     //ZSTD_CCtx_setParameter(_comp_ress->cctx, ZSTD_c_checksumFlag, 1);
 
