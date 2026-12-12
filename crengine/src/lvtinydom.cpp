@@ -5425,8 +5425,11 @@ bool ldomDocument::enablePartialRerendering( bool enable ) {
         // and do a full rendering if there is none.)
         _partial_rerendering_enabled = true;
     }
-    else if ( enable && !_partial_rerendering_enabled && canBePartiallyRerendered() && _rendered ) {
+    else if ( enable && !_partial_rerendering_enabled && canBePartiallyRerendered() && _rendered && !_just_rendered_from_cache ) {
         // This needs to be called after the document has been fully rendered once.
+        // (Not if just opened from a cache file: render() has yet to check that its rendering
+        // is valid for the current settings, and updating the hashes below would have it
+        // accepted even if it isn't. This can be called again after render().)
         _partial_rerendering_enabled = true;
         // Remember _nodeStyleHash as it was before enabling partial rendering, and keep using it.
         // If no rendering setting has changed (no partial rerendering needed), ldomDocument::render()

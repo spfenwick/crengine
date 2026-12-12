@@ -731,6 +731,8 @@ static int timeFirstPage(const Options & o, const std::string & css) {
 // - doing that full rendering in a forked process, which saves the cache file, before
 //   closing without it in the main process (as KOReader does): same expectation, the
 //   main process must not write over the cache file when closing.
+// Then reopen it from the cache file with another font size, enabling partial rerendering
+// before rendering: the cached rendering must not be used.
 // Returns the number of differences, -1 on error.
 static int firstOpenCacheCheck(const Options & o, const std::string & css, LVColorDrawBuf & buf,
                                const std::vector<PageRec> & full) {
@@ -818,6 +820,35 @@ static int firstOpenCacheCheck(const Options & o, const std::string & css, LVCol
             total += d;
         }
     }
+    std::vector<PageRec> reopened, loaded;
+    for (int from_cache = 1; from_cache >= 0; from_cache--) {
+        if (!from_cache)
+            ldomDocCache::clear();
+        LVDocView view(32);
+        setupView(view, o, css, o.from_font + 6);
+        if (!view.LoadDocument(o.epub.c_str()))
+            return -1;
+        ldomDocument * doc = view.getDocument();
+        if (from_cache) {
+            if (!doc->hasCacheFile() || doc->isCacheFileStale()) {
+                printf("reopen with another font size: not from cache\n  => unexpected\n");
+                total++;
+            }
+            doc->enablePartialRerendering(true);
+        }
+        view.checkRender();
+        if (from_cache) {
+            std::vector<DrawRec> draws;
+            if (visitAll(view, buf, o, draws) < 0)
+                return -1;
+        }
+        if (!capturePages(view, buf, from_cache ? reopened : loaded, o, from_cache ? "reopen-font" : "load-font"))
+            return -1;
+    }
+    int d = comparePages("reopen-font", reopened, "load-font", loaded, o, false);
+    printf("reopen from cache with another font size (%d -> %d), with partial rerendering:\n"
+           "  => %d differing page(s) with the full rendering\n", o.from_font, o.from_font + 6, d);
+    total += d;
     return total;
 }
 

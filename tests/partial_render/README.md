@@ -104,6 +104,10 @@ full rendering. This is done when closing:
 - after a full rendering in a forked process, which saves the cache file (as
   KOReader does): the same, the main process must not write over it.
 
+The book is then reopened from the cache file with another font size, with
+partial rerendering enabled before rendering: the cached rendering must not be
+used.
+
 With `--time-first-page`, `--first-open` times opening the book with no cache:
 parsing, the first rendering (placeholders only, or full) and going to and
 drawing a chapter's first page.
