@@ -14,6 +14,9 @@ Each EPUB is built to exercise one aspect of partial rerendering:
   margins.epub             large top/bottom margins on the first/last block of
                            each chapter, to test margin collapsing between
                            DocFragments
+  late-styles.epub         CSS with :last-child, which needs all styles to be
+                           computed again once the book is loaded, and TOC
+                           entries targeting headings instead of files
 
 Footnote edge cases, each made in two variants, "-same" (notes in the same
 chapter as their links) and "-separate" (notes in a separate notes file):
@@ -107,8 +110,9 @@ def xhtml(title, body):
 """
 
 
-def write_epub(path, title, chapters, css=BASE_CSS, nonlinear=()):
-    """chapters: list of (filename, xhtml_string); nonlinear: filenames with linear="no"."""
+def write_epub(path, title, chapters, css=BASE_CSS, nonlinear=(), toc_anchor=""):
+    """chapters: list of (filename, xhtml_string); nonlinear: filenames with linear="no";
+    toc_anchor: "#id" to add to the TOC entries targets."""
     manifest = [
         '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
         '<item id="style" href="style.css" media-type="text/css"/>',
@@ -124,7 +128,7 @@ def write_epub(path, title, chapters, css=BASE_CSS, nonlinear=()):
         linear = ' linear="no"' if fname in nonlinear else ""
         spine.append(f'<itemref idref="{cid}"{linear}/>')
         nav.append(f'<navPoint id="n{i}" playOrder="{i + 1}"><navLabel><text>{fname}</text>'
-                   f'</navLabel><content src="{fname}"/></navPoint>')
+                   f'</navLabel><content src="{fname}{toc_anchor}"/></navPoint>')
     opf = f"""<?xml version="1.0" encoding="UTF-8"?>
 <package version="2.0" xmlns="http://www.idpf.org/2007/opf" unique-identifier="bookid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
@@ -247,6 +251,20 @@ def make_margins(out):
             parts.append(f'<p class="{cls.strip()}">{t.paragraph()}</p>')
         chapters.append((f"ch{i + 1:02d}.xhtml", xhtml(f"Chapter {i + 1}", "\n".join(parts))))
     write_epub(os.path.join(out, "margins.epub"), "margins", chapters)
+
+
+def make_late_styles(out):
+    t = Text(5)
+    chapters = []
+    for i in range(10):
+        parts = [f'<h1 id="heading">Chapter {i + 1}</h1>']
+        for _ in range(t.rng.randint(2, 20)):
+            paras = "".join(f"<p>{t.paragraph(1, 3)}</p>" for _ in range(t.rng.randint(1, 4)))
+            parts.append(f'<div class="group">{paras}</div>')
+        chapters.append((f"ch{i + 1:02d}.xhtml", xhtml(f"Chapter {i + 1}", "\n".join(parts))))
+    write_epub(os.path.join(out, "late-styles.epub"), "late-styles", chapters,
+               css=BASE_CSS + ".group p:last-child { margin-bottom: 2em; font-style: italic; }\n",
+               toc_anchor="#heading")
 
 
 class FootnoteBook:
@@ -419,6 +437,7 @@ def main():
     make_footnotes(out, separate=False)
     make_short_chapters(out)
     make_margins(out)
+    make_late_styles(out)
     for separate in (False, True):
         make_fn_contexts(out, separate)
         make_fn_multiref(out, separate)

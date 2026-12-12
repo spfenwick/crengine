@@ -127,6 +127,7 @@ measure is the fastest of `--repeat` runs (default 3).
 |---|---|
 | `basic.epub` | chapters of varied length, headings, lists, tables, blockquotes |
 | `margins.epub` | large margins on the first/last block of each chapter |
+| `late-styles.epub` | CSS with `:last-child` (styles computed again after loading), TOC entries targeting headings |
 | `short-chapters.epub` | 40 chapters shorter than a page (use with `--no-chapter-breaks`) |
 | `footnotes-same.epub` | in-page footnotes in the same chapter as their links |
 | `footnotes-separate.epub` | in-page footnotes in a separate notes file |

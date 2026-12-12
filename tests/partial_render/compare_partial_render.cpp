@@ -929,6 +929,9 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "the first rendering was not a partial one\n");
                 return 2;
             }
+            // As KOReader does before drawing anything: this gets the position of
+            // nodes in DocFragments not yet rendered
+            view.getToc();
             int frag_count = (int)docFragments(view).size();
             printf("fragments: %d, estimated pages at first open: %d\n", frag_count, view.getPageCount(true));
             if (o.to_font != o.from_font || resize) {
