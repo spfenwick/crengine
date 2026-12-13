@@ -10907,7 +10907,9 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
     if ( finalNode!=NULL ) {
         lvRect rc;
         finalNode->getAbsRect( rc, extended ); // inner=true if extended=true
-        if (rc.height() == 0 && rc.width() > 0) {
+        // (With a partial first rendering, nodes not yet rendered have no width:
+        // formatting them would be slow and use a lot of memory.)
+        if (rc.height() == 0 && (rc.width() > 0 || doc->isPartialFirstRender())) {
             rect = rc;
             rect.bottom++;
             return true;
