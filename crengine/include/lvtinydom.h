@@ -2734,6 +2734,7 @@ private:
     int _screen_height;
     int _screen_width;
     bool _parsing;
+    bool _styles_reinit_forced; // forceReinitStyles() called, and no rendering done since
     bool _rendered;
     bool _just_rendered_from_cache;
     bool _toc_from_cache_valid;
@@ -2851,9 +2852,14 @@ public:
 #if BUILD_LITE!=1
     lUInt32 getDocumentRenderingHash() { return _doc_rendering_hash; }
     void forceReinitStyles() {
-        dropStyles();
+        // Have the next render() do a full styles re-init (it drops the current
+        // ones itself). We don't drop them here: a partial first rendering only
+        // re-inits the styles of a DocFragment when drawing it, and the others
+        // need to have some as they can be accessed before that (ie. by getRect()
+        // when getting the pages of the TOC items).
         _hdr.render_style_hash = 0;
         _rendered = false;
+        _styles_reinit_forced = true;
     }
 
     ListNumberingPropsRef getNodeNumberingProps( lUInt32 nodeDataIndex );
