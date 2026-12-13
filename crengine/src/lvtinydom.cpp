@@ -3973,6 +3973,8 @@ ldomDocument::ldomDocument()
 , _partial_rerendering_fake_node_style_hash(0)
 , _rendered_fragments(16)
 , _doc_pages(NULL)
+, _partial_footnotes(64)
+, _footnotes_selection(NULL)
 #endif
 , lists(100)
 , _parsingDocFragmentIdx(-1)
@@ -4025,6 +4027,8 @@ ldomDocument::ldomDocument( ldomDocument & doc )
 , _partial_rerendering_fake_node_style_hash(0)
 , _rendered_fragments(16)
 , _doc_pages(NULL)
+, _partial_footnotes(64)
+, _footnotes_selection(NULL)
 #endif
 , _container(doc._container)
 , lists(100)
@@ -5034,6 +5038,7 @@ ldomDocument::~ldomDocument()
     // keeping alive some font instances (eg. for initial-letter).
     // Drop them before unregistering document fonts.
     clearRendBlockCache();
+    clearPartialFootNotes();
 #endif
     _def_font.Clear();
     _fonts.clear();
@@ -5421,6 +5426,7 @@ bool ldomDocument::enablePartialRerendering( bool enable ) {
         _partial_rerenderings_count = 0;
         _rerendering_delayed = false;
         _rendered_fragments.clear();
+        clearPartialFootNotes();
         _nodeStyleHash = 0; // have it recomputed
         if ( did_some_partial_rerenderings ) {
             // Some partial rerenderings did happen: the rendering info
@@ -5437,6 +5443,379 @@ bool ldomDocument::enablePartialRerendering( bool enable ) {
     return _partial_rerendering_enabled;
 }
 
+void ldomDocument::clearPartialFootNotes() {
+    LVHashTable<lUInt32, PartialFootNote *>::iterator it = _partial_footnotes.forwardIterator();
+    LVHashTable<lUInt32, PartialFootNote *>::pair * p;
+    while ( (p = it.next()) )
+        delete p->value;
+    _partial_footnotes.clear();
+}
+
+static ldomNode * getDocFragmentOf( ldomNode * node ) {
+    while ( node && !node->isRoot() ) {
+        if ( node->isElement() && node->getNodeId() == el_DocFragment )
+            return node;
+        node = node->getParentNode();
+    }
+    return NULL;
+}
+
+// The node holding an in-page footnote: the outermost among the target itself and its
+// ancestors (inside 'fragment') with -cr-hint: footnote-inpage, as when rendering, where
+// this hint is ignored on inline nodes and on those already inside a footnote.
+// When called before the DocFragment is restyled, this checks the styles from the previous
+// rendering (this hint shouldn't depend on what is changed by rendering settings).
+// They may also have been inline or hidden in this previous rendering, and no longer be:
+// 'any_rend_method' allows getting them too.
+static ldomNode * getFootNoteNodeOf( ldomNode * target, ldomNode * fragment, bool any_rend_method=false ) {
+    ldomNode * fnode = NULL;
+    for ( ldomNode * n = target; n && n != fragment && !n->isRoot(); n = n->getParentNode() ) {
+        if ( !n->isElement() )
+            continue;
+        if ( !any_rend_method && ( n->getRendMethod() == erm_inline || n->getRendMethod() == erm_invisible ) )
+            continue;
+        css_style_ref_t ts = n->getStyle();
+        if ( !ts.isNull() && STYLE_HAS_CR_HINT(ts, FOOTNOTE_INPAGE) )
+            fnode = n;
+    }
+    return fnode;
+}
+
+// The blocks shown in an in-page footnote after the content of its node, as they extend it
+// (-cr-hint: extend-footnote-inpage, on its next siblings, as when rendering and styling,
+// with autoBoxing ignored), given as the children of the footnote node's parent holding them,
+// so they can be drawn with the same doc_x/doc_y as the footnote node.
+static void getFootNoteExtensions( ldomNode * fnode, LVArray<ldomNode *> & nodes ) {
+    ldomNode * parent = fnode->getParentNode();
+    for ( ldomNode * n = fnode->getUnboxedNextSibling(true); n; n = n->getUnboxedNextSibling(true) ) {
+        css_style_ref_t style = n->getStyle();
+        if ( style.isNull() || !STYLE_HAS_CR_HINT(style, EXTEND_FOOTNOTE_INPAGE)
+                            || STYLE_HAS_CR_HINT(style, FOOTNOTE_INPAGE) )
+            break;
+        ldomNode * top = n;
+        while ( top && top->getParentNode() != parent )
+            top = top->getParentNode();
+        if ( !top )
+            break;
+        if ( nodes.length() == 0 || nodes[nodes.length()-1] != top )
+            nodes.add( top );
+    }
+}
+
+// Top of a node in the coordinates of the flow it was just rendered in,
+// in which 'flow_container' was at y=0
+static int getTopInFlow( ldomNode * node, ldomNode * flow_container ) {
+    int y = 0;
+    for ( ldomNode * n = node; n && n != flow_container; n = n->getParentNode() ) {
+        RenderRectAccessor fmt( n );
+        y += fmt.getY();
+    }
+    return y;
+}
+
+static ldomNode * getHrefTarget( ldomDocument * doc, ldomNode * a ) {
+    lString32 href = a->getAttributeValue(LXML_NS_ANY, attr_href);
+    if ( href.length() < 2 || href.firstChar() != '#' )
+        return NULL;
+    css_style_ref_t style = a->getStyle();
+    if ( !style.isNull() && STYLE_HAS_CR_HINT(style, NOTEREF_IGNORE) )
+        return NULL;
+    lUInt32 idx = doc->findAttrValueIndex( href.c_str() + 1 );
+    return idx != (lUInt32)-1 ? doc->getNodeById( idx ) : NULL;
+}
+
+// Calls fn(a) for each <a href> element inside 'top'
+template <typename Fn> static void forEachLink( ldomNode * top, Fn fn ) {
+    ldomNode * node = top;
+    while ( node ) {
+        if ( node->isElement() ) {
+            if ( node->getNodeId() == el_a && node->hasAttribute(LXML_NS_ANY, attr_href) )
+                fn( node );
+            if ( node->getChildCount() > 0 ) {
+                node = node->getChildNode(0);
+                continue;
+            }
+        }
+        // Next node in document order, not leaving 'top'
+        while ( node && node != top && node->getNodeIndex() == (int)node->getParentNode()->getChildCount() - 1 )
+            node = node->getParentNode();
+        if ( !node || node == top )
+            break;
+        node = node->getParentNode()->getChildNode( node->getNodeIndex() + 1 );
+    }
+}
+
+// Remember the content lines of the in-page footnotes met when rendering a DocFragment,
+// relative to the top of their footnote node. 'flow_container' is the node that was at
+// y=0 in the rendering flow.
+void ldomDocument::savePartialFootNotes( LVRendPageContext & context, ldomNode * flow_container ) {
+    LVHashTable<lString32, LVFootNoteRef>::iterator it = context.getFootNotes().forwardIterator();
+    LVHashTable<lString32, LVFootNoteRef>::pair * p;
+    while ( (p = it.next()) ) {
+        LVFootNote * note = p->value.get();
+        if ( !note || note->empty() )
+            continue; // a link to a footnote whose content was not met here
+        lUInt32 idx = findAttrValueIndex( p->key.c_str() );
+        ldomNode * target = idx != (lUInt32)-1 ? getNodeById( idx ) : NULL;
+        ldomNode * fnode = target ? getFootNoteNodeOf( target, getDocFragmentOf(target) ) : NULL;
+        if ( !fnode )
+            continue;
+        int top = getTopInFlow( fnode, flow_container );
+        PartialFootNote * pfn = _partial_footnotes.get( fnode->getDataIndex() );
+        if ( !pfn ) {
+            pfn = new PartialFootNote();
+            _partial_footnotes.set( fnode->getDataIndex(), pfn );
+        }
+        lvRect parent_rc;
+        fnode->getParentNode()->getAbsRect( parent_rc );
+        pfn->parent_x = parent_rc.left;
+        if ( !pfn->ids.contains( p->key ) )
+            pfn->ids.add( p->key );
+        pfn->starts.clear();
+        pfn->heights.clear();
+        pfn->flags.clear();
+        pfn->link_ids.clear();
+        pfn->link_lines.clear();
+        for ( int i=0; i < note->length(); i++ ) {
+            LVRendLineInfo * line = note->getLine(i);
+            pfn->starts.add( line->getStart() - top );
+            pfn->heights.add( line->getHeight() );
+            pfn->flags.add( line->getFlags() & ~(RN_SPLIT_FOOT_LINK) );
+            // Keep its links: the footnotes they target are shown with it (nested footnotes)
+            LVFootNoteList * links = line->getLinks();
+            for ( int k=0; links && k < links->length(); k++ ) {
+                pfn->link_ids.add( links->get(k)->getId() );
+                pfn->link_lines.add( i );
+            }
+        }
+    }
+}
+
+// Give the footnotes linked from this DocFragment, but located in other DocFragments,
+// their content (saved by savePartialFootNotes()).
+void ldomDocument::addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment ) {
+    context.setFootNotesOnly();
+    LVHashTable<lUInt32, bool> seen( 64 );
+    // The links of the footnotes we add may target other footnotes (nested footnotes, shown
+    // with them): add these too, until no new one is met.
+    while ( addPartialFootNotesOnce( context, fragment, seen ) ) {}
+}
+
+bool ldomDocument::addPartialFootNotesOnce( LVRendPageContext & context, ldomNode * fragment, LVHashTable<lUInt32, bool> & seen ) {
+    // Gather them first, as adding a footnote updates what we iterate
+    LVArray<lUInt32> fnodes;
+    LVHashTable<lString32, LVFootNoteRef>::iterator it = context.getFootNotes().forwardIterator();
+    LVHashTable<lString32, LVFootNoteRef>::pair * p;
+    while ( (p = it.next()) ) {
+        LVFootNote * note = p->value.get();
+        if ( !note || note->isActual() || !note->empty() )
+            continue; // its content was met here
+        lUInt32 idx = findAttrValueIndex( p->key.c_str() );
+        ldomNode * target = idx != (lUInt32)-1 ? getNodeById( idx ) : NULL;
+        ldomNode * target_frag = target ? getDocFragmentOf( target ) : NULL;
+        if ( !target_frag || target_frag == fragment )
+            continue;
+        ldomNode * fnode = getFootNoteNodeOf( target, target_frag );
+        if ( !fnode || seen.get( fnode->getDataIndex() ) )
+            continue;
+        seen.set( fnode->getDataIndex(), true );
+        fnodes.add( fnode->getDataIndex() );
+    }
+    for ( int i=0; i < fnodes.length(); i++ ) {
+        PartialFootNote * pfn = _partial_footnotes.get( fnodes[i] );
+        if ( !pfn )
+            continue;
+        // (With all its ids, so it is shown only once if more than one is linked from a page)
+        context.enterFootNote( pfn->ids, false, fnodes[i] );
+        int k = 0;
+        for ( int l=0; l < pfn->starts.length(); l++ ) {
+            int start = pfn->starts[l];
+            context.AddLine( start, start + pfn->heights[l], pfn->flags[l] );
+            for ( ; k < pfn->link_lines.length() && pfn->link_lines[k] == l; k++ )
+                context.addLink( pfn->link_ids[k] );
+        }
+        context.leaveFootNote();
+    }
+    return fnodes.length() > 0;
+}
+
+bool ldomDocument::checkSkippedFootNote( ldomNode * node, bool before_restyle ) {
+    if ( !_footnotes_selection )
+        return false;
+    css_style_ref_t style = node->getStyle();
+    if ( style.isNull() )
+        return false;
+    // Before restyling, only plain blocks: the styles of others may be needed to lay out
+    // the wanted footnotes (ie. the fonts of all list items, for their markers' width)
+    if ( before_restyle && ( style->display != css_d_block || style->float_ > css_f_none ) )
+        return false;
+    if ( !STYLE_HAS_CR_HINT(style, FOOTNOTE_INPAGE) && !STYLE_HAS_CR_HINT(style, EXTEND_FOOTNOTE_INPAGE) )
+        return false;
+    // Only skip blocks (this is the rendering method from the previous rendering: others may
+    // not be footnotes, as this hint is ignored on inline nodes, or may have become blocks)
+    if ( node->getRendMethod() != erm_block && node->getRendMethod() != erm_final )
+        return false;
+    if ( _footnotes_selection->wanted.get( node->getDataIndex() ) )
+        return false;
+    if ( getFootNoteNodeOf( node->getParentNode(), _footnotes_selection->fragment ) )
+        return false; // part of a footnote we need
+    for ( ldomNode * n = node; n && n != _footnotes_selection->fragment; n = n->getParentNode() ) {
+        if ( _footnotes_selection->extensions.get( n->getDataIndex() ) )
+            return false; // extends a footnote we need (or is inside a block that does)
+    }
+    _footnotes_selection->skipped.set( node->getDataIndex(), true );
+    return true;
+}
+
+// Gather the positions of the nodes in this DocFragment, except those inside footnotes
+// and in the blocks extending them
+static void getRectsOutsideFootNotes( ldomNode * node, LVArray<lUInt32> & nodes, LVArray<lvdomElementFormatRec> & rects,
+                                      LVHashTable<lUInt32, bool> & extensions ) {
+    if ( extensions.get( node->getDataIndex() ) )
+        return;
+    RenderRectAccessor fmt( node );
+    nodes.add( node->getDataIndex() );
+    rects.add( fmt );
+    if ( STYLE_HAS_CR_HINT(node->getStyle(), FOOTNOTE_INPAGE) && node->getRendMethod() != erm_inline )
+        return;
+    for ( int i=0; i < node->getChildCount(); i++ ) {
+        ldomNode * child = node->getChildNode(i);
+        if ( child->isElement() )
+            getRectsOutsideFootNotes( child, nodes, rects, extensions );
+    }
+}
+
+// Lay out a DocFragment as partialRender() does, but skipping the footnotes other than those
+// with one of these targets, only to save the lines of the latter: this DocFragment is still
+// to be rendered, and its pages are left as they are.
+void ldomDocument::layoutFootNotes( ldomNode * fragment, LVArray<ldomNode *> & targets ) {
+    FootNotesSelection selection( fragment );
+    for ( int i=0; i < targets.length(); i++ ) {
+        if ( getDocFragmentOf( targets[i] ) != fragment )
+            continue;
+        for ( ldomNode * n = targets[i]; n != fragment; n = n->getParentNode() )
+            selection.wanted.set( n->getDataIndex(), true );
+        // The blocks extending it are laid out with it (they are drawn with it, so they
+        // keep their new positions too)
+        ldomNode * fnode = getFootNoteNodeOf( targets[i], fragment, true );
+        LVArray<ldomNode *> extensions;
+        if ( fnode )
+            getFootNoteExtensions( fnode, extensions );
+        for ( int k=0; k < extensions.length(); k++ )
+            selection.extensions.set( extensions[k]->getDataIndex(), true );
+    }
+    LVArray<lUInt32> nodes;
+    LVArray<lvdomElementFormatRec> rects;
+    getRectsOutsideFootNotes( fragment, nodes, rects, selection.extensions );
+
+    _footnotes_selection = &selection;
+    _renderedBlockCache.clear();
+    _stylesheet.push();
+    fragment->initNodeStyleRecursive(NULL);
+    _styleSheetCache.clear();
+    _stylesheet.pop();
+    fragment->initNodeRendMethodRecursive();
+    LVRendPageList pages; // (not used, but needed for footnotes to be handled)
+    LVRendPageContext context( &pages, _page_height, _def_font->getSize() );
+    renderBlockElement( context, fragment, 0, 0, _page_width, _partial_rerendering_usable_left_overflow,
+                        _partial_rerendering_usable_right_overflow );
+    _renderedBlockCache.clear();
+    _footnotes_selection = NULL;
+    savePartialFootNotes( context, fragment->getParentNode() );
+
+    // Restore the positions of what is not in a footnote, so that the current pages
+    // of this DocFragment can still be associated to it, and get it rendered when drawn.
+    for ( int i=0; i < nodes.length(); i++ ) {
+        ldomNode * n = getTinyNode( nodes[i] );
+        if ( !n || !n->isElement() || getFootNoteNodeOf( n, fragment ) )
+            continue;
+        n->setRenderData( rects[i] );
+    }
+}
+
+// Get the in-page footnotes linked from this DocFragment, but located in other
+// DocFragments not rendered for the current rendering, laid out. This must happen
+// before rendering this one, as rerendering a previous DocFragment would shift it.
+void ldomDocument::prepareLinkedFootNotes( ldomNode * fragment ) {
+    if ( !getDocFlag(DOC_FLAG_ENABLE_FOOTNOTES) )
+        return;
+    LVArray<ldomNode *> targets;
+    LVArray<ldomNode *> frags;       // where to lay out only these targets
+    LVArray<ldomNode *> whole_frags; // to be fully rerendered
+    // Footnotes linked from these footnotes are shown with them (nested footnotes): they are
+    // needed too, so we follow the links of each footnote met (once).
+    LVArray<ldomNode *> fnodes_to_follow;
+    LVHashTable<lUInt32, bool> followed( 64 );
+    auto handleLink = [&]( ldomNode * a ) {
+        ldomNode * target = getHrefTarget( this, a );
+        ldomNode * target_frag = target ? getDocFragmentOf( target ) : NULL;
+        if ( !target_frag || target_frag == fragment )
+            return;
+        ldomNode * fnode = getFootNoteNodeOf( target, target_frag, true );
+        if ( !fnode )
+            return;
+        if ( !followed.get( fnode->getDataIndex() ) ) {
+            followed.set( fnode->getDataIndex(), true );
+            fnodes_to_follow.add( fnode );
+        }
+        if ( whole_frags.indexOf(target_frag) >= 0 )
+            return;
+        if ( _rendered_fragments.get(target_frag->getDataIndex()) == _doc_rendering_hash )
+            return; // already rerendered: its footnotes have been saved
+        if ( _partial_footnotes.get( fnode->getDataIndex() ) )
+            return;
+        // Some footnotes are shown with content drawn by an ancestor: the marker of a parent
+        // list item. (The next blocks extending a footnote are drawn with it.)
+        bool whole = false;
+        for ( ldomNode * n = fnode->getParentNode(); n != target_frag && !whole; n = n->getParentNode() )
+            whole = n->getStyle()->display == css_d_list_item_block;
+        if ( whole ) {
+            whole_frags.add( target_frag );
+            return;
+        }
+        targets.add( target );
+        if ( frags.indexOf(target_frag) < 0 )
+            frags.add( target_frag );
+    };
+    forEachLink( fragment, handleLink );
+    for ( int i=0; i < fnodes_to_follow.length(); i++ ) // (grows as we go)
+        forEachLink( fnodes_to_follow[i], handleLink );
+    for ( int i=0; i < frags.length(); i++ ) {
+        if ( whole_frags.indexOf( frags[i] ) < 0 )
+            layoutFootNotes( frags[i], targets );
+    }
+    for ( int i=0; i < whole_frags.length(); i++ )
+        partialRender( whole_frags[i] );
+}
+
+bool ldomDocument::getFootNoteDrawPosition( lUInt32 node_index, int start, LVArray<ldomNode *> & draw_nodes, int & doc_x, int & doc_y ) {
+    draw_nodes.clear();
+    ldomNode * fnode = getTinyNode( node_index );
+    if ( !fnode || !fnode->isElement() )
+        return false;
+    ldomNode * frag = getDocFragmentOf( fnode );
+    if ( frag && _rendered_fragments.get(frag->getDataIndex()) != _doc_rendering_hash ) {
+        // Its DocFragment has not been rerendered: draw only the footnote node, and the
+        // blocks extending it (siblings, laid out by layoutFootNotes() in the same parent)
+        PartialFootNote * pfn = _partial_footnotes.get( node_index );
+        if ( !pfn )
+            return false; // rendering settings just changed: this page is to be replaced
+        RenderRectAccessor fmt( fnode );
+        draw_nodes.add( fnode );
+        getFootNoteExtensions( fnode, draw_nodes );
+        doc_x = pfn->parent_x;
+        doc_y = -( start + fmt.getY() );
+        return true;
+    }
+    // Draw it from where it is in the document
+    lvRect rc;
+    fnode->getAbsRect( rc );
+    draw_nodes.add( getRootNode() );
+    doc_x = 0;
+    doc_y = -( rc.top + start );
+    return true;
+}
+
 bool ldomDocument::partialRender( ldomNode * node ) {
     // printf("partialRender %x? %x != %x)\n", node->getDataIndex(), _rendered_fragments.get(node->getDataIndex()), _doc_rendering_hash);
     if ( _rendered_fragments.get(node->getDataIndex()) == _doc_rendering_hash ) {
@@ -5444,6 +5823,10 @@ bool ldomDocument::partialRender( ldomNode * node ) {
         return false;
     }
     _rendered_fragments.set(node->getDataIndex(), _doc_rendering_hash);
+
+    // Have the DocFragments holding in-page footnotes linked from this one rerendered
+    // first, so we can show these footnotes in our pages.
+    prepareLinkedFootNotes( node );
 
     // As the reference absolute y (start of the height section what we'll be replacing),
     // we use the previous DocFragment bottom. DocFragments can be separated by some
@@ -5522,25 +5905,15 @@ bool ldomDocument::partialRender( ldomNode * node ) {
                         _partial_rerendering_usable_right_overflow, REND_DIRECTION_UNSET, NULL,
                         getRenderBlockRenderingFlags(), parent_y, starts_after_content );
     _renderedBlockCache.restoreSize(); // Restore original cache size
+    savePartialFootNotes( context, getRootNode() ); // (rendered at absolute y)
+    addPartialFootNotes( context, node );
     context.Finalize(); // build the new pages
-        // As-is, newpages may contain in-page footnotes, but only those found in this same
-        // DocFragment. Those in a later DocFragment won't be found, and so won't be shown.
-        // We would have liked to include them: for each href= met when rendering this DocFragment
-        // (they are available as the keys of the private context.footNotes), we would need to
-        // find out the DocFragment nodes that contain these targets, and partially render each
-        // of them, to pick out their footnotes and somehow forward them into our 'context' here
-        // so they are included when making the pages of this DocFragment by context.Finalize().
-        // This feels complicated (mostly, the part of adjusting the y/h of all the fragments
-        // we may met, before or after this one (and if before, re-adjusting this one), and we
-        // would need to update all the footnotes lines y/h of all the fragment we have already
-        // partially rerendered (or discard them if simpler).
-        // Moreover, we can't know if a href= will really link to a footnote before rendering
-        // its target DocFragment: it could be a link to another chapter, and we would partially
-        // render this whole chapter (and if on an in-book ToC, linking to all the chapters, we
-        // would be partially rerender the whole book!)
-        // So, sadly, but to be safe and quick, we won't do this complicated work: we will miss
-        // some in-page footnotes when doing partial rerenderings (but we'll meet them back on
-        // the next full rerendering).
+        // In-page footnotes located in other DocFragments are included: these DocFragments
+        // have been laid out first (by prepareLinkedFootNotes()), and their footnotes
+        // lines have been added by addPartialFootNotes(), relative to their node.
+        // Footnotes that don't fit on our last page are put on a footnotes-only page at
+        // our end, while a full rendering puts them on the next DocFragment's first page:
+        // the pages of that next DocFragment may then break at different places.
 
     // Reset this DocFragment relative y to our expected value
     {
@@ -19579,6 +19952,11 @@ void ldomDocument::updateRenderContext()
     CRLog::info("Updating render properties: styleHash=%x, stylesheetHash=%x, docflags=%x, width=%x, height=%x, nodeDisplayStyleHash=%x",
                 _hdr.render_style_hash, _hdr.stylesheet_hash, _hdr.render_docflags, _hdr.render_dx, _hdr.render_dy, _hdr.node_displaystyle_hash);
     _doc_rendering_hash = _hdr.getRenderingHash();
+    // Forget what was partially rendered: when going back to previous settings (ie. rotating
+    // back), we get the same _doc_rendering_hash, but layoutFootNotes() may since
+    // have changed the layout of their node in a DocFragment that was rendered with it.
+    _rendered_fragments.clear();
+    clearPartialFootNotes();
 }
 
 /// check document formatting parameters before render - whether we need to reformat; returns false if render is necessary
@@ -20758,7 +21136,7 @@ void ldomNode::recurseElementsDeepFirst( void (*pFun)( ldomNode * node ) )
     for (int i=0; i<cnt; i++)
     {
         ldomNode * child = getChildNode( i );
-        if ( child && child->isElement() )
+        if ( child && child->isElement() && !getDocument()->isSkippedFootNote( child ) )
         {
             child->recurseElementsDeepFirst( pFun );
         }
@@ -20835,8 +21213,16 @@ static void updateStyleDataRecursive( ldomNode * node, LVDocViewCallback * progr
         }
     }
 
+    // When laying out only some footnotes, those not needed are skipped: if possible
+    // without restyling them (with their style from the previous rendering or loading)
+    ldomDocument * doc = node->getDocument();
+    if ( doc->checkSkippedFootNote(node, true) ) {
+        if ( styleSheetChanged )
+            doc->getStyleSheet()->pop();
+        return;
+    }
     node->initNodeStyle(docFragmentIdx);
-    int n = node->getChildCount();
+    int n = doc->checkSkippedFootNote(node) ? 0 : node->getChildCount();
     for ( int i=0; i<n; i++ ) {
         ldomNode * child = node->getChildNode(i);
         if ( child->isElement() )
@@ -20858,6 +21244,7 @@ void ldomNode::initNodeStyleRecursive( LVDocViewCallback * progressCallback )
     if (progressCallback)
         progressCallback->OnNodeStylesUpdateEnd();
 }
+
 #endif
 
 /// calls specified function recursively for all elements of DOM tree

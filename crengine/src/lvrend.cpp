@@ -5117,6 +5117,8 @@ int renderBlockElementLegacy( LVRendPageContext & context, ldomNode * enode, int
 {
     if ( enode->isElement() )
     {
+        if ( enode->getDocument()->isSkippedFootNote(enode) ) // partial rerendering: not needed
+            return 0;
         css_style_ref_t style = enode->getStyle();
         bool isFootNoteBody = false;
         lString32 footnoteId;
@@ -7746,6 +7748,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
 
     int m = enode->getRendMethod();
     if (m == erm_invisible) // don't render invisible blocks
+        return;
+    if ( enode->getDocument()->isSkippedFootNote(enode) ) // partial rerendering: not needed
         return;
 
     css_style_ref_t style = enode->getStyle();
