@@ -3962,6 +3962,7 @@ ldomDocument::ldomDocument()
 , _screen_height(0)
 , _screen_width(0)
 , _parsing(false)
+, _styles_reinit_forced(false)
 , _rendered(false)
 , _just_rendered_from_cache(false)
 , _toc_from_cache_valid(false)
@@ -4023,6 +4024,8 @@ ldomDocument::ldomDocument( ldomDocument & doc )
 , _page_width(doc._page_width)
 , _screen_height(doc._screen_height)
 , _screen_width(doc._screen_width)
+, _parsing(false)
+, _styles_reinit_forced(false)
 , _rerendering_delayed(false)
 , _partial_rerendering_enabled(false)
 , _partial_rerenderings_count(0)
@@ -9872,7 +9875,11 @@ ldomDocumentWriter::~ldomDocumentWriter()
         _document->getRootNode()->initNodeFont();
         //if ( !_document->validateDocument() )
         //    CRLog::error("*** document style validation failed!!!");
-        _document->updateRenderContext();
+        if ( !_document->_styles_reinit_forced ) {
+            // (With some formats, 2 writers are used on the same document: don't have the
+            // last one cancel the styles re-init requested below by the first one.)
+            _document->updateRenderContext();
+        }
         _document->dumpStatistics();
         if ( _document->_nodeStylesInvalidIfLoadingReasons ) {
             if ( _document->_nodeStylesInvalidIfLoadingReasons & NODE_STYLES_INVALID_PECULIAR_CSS_PSEUDOCLASSES ) {
@@ -19983,6 +19990,7 @@ void ldomDocument::updateRenderContext()
     lUInt32 styleHash = calcStyleHash(_rendered, _partial_rerendering_fake_node_style_hash);
     lUInt32 stylesheetHash = (((_ua_stylesheet.getHash() * 31) + calcHash(_def_style))*31 + calcHash(_def_font))*31 + getFontFamilyFontsHash();
     //calcStyleHash( getRootNode(), styleHash );
+    _styles_reinit_forced = false;
     _hdr.render_style_hash = styleHash;
     _hdr.stylesheet_hash = stylesheetHash;
     _hdr.render_dx = dx;
