@@ -1,0 +1,7 @@
+/* Mark EPUB3 footnotes as in-page footnotes by their epub:type, the way a
+   reader's style tweak would (approximation, not copied from any reader),
+   for use with fn-nohint-separate.epub and the harness --extra-css. */
+*[type~="footnote"], *[type~="note"], *[type~="endnote"], *[type~="rearnote"] {
+    -cr-hint: footnote-inpage;
+    font-size: 80%;
+}
