@@ -286,6 +286,18 @@ target_link_libraries(crengine PRIVATE ${CRE_LIBS})
 
 # }}}
 
+# tests {{{
+
+option(BUILD_PARTIAL_RENDER_TEST "build the partial rerendering comparison tool" OFF)
+if(BUILD_PARTIAL_RENDER_TEST)
+    add_executable(compare_partial_render tests/partial_render/compare_partial_render.cpp)
+    target_compile_features(compare_partial_render PRIVATE cxx_std_17)
+    target_include_directories(compare_partial_render PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(compare_partial_render PRIVATE crengine ${CRE_LIBS})
+endif()
+
+# }}}
+
 # linting {{{
 
 foreach(F IN LISTS CRE_CSS CRE_HYPH_PATS CRE_SRCS)
