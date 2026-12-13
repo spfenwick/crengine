@@ -518,6 +518,8 @@ class LVContainerItemInfo
 {
 public:
     virtual lvsize_t        GetSize() const = 0;
+    /// returns the compressed size in the archive (or GetSize() if not compressed or unknown)
+    virtual lvsize_t        GetPackedSize() const { return GetSize(); }
     virtual const lChar32 * GetName() const = 0;
     virtual lUInt32         GetFlags() const = 0;
     virtual bool            IsContainer() const = 0;
@@ -554,6 +556,7 @@ protected:
     lUInt32      m_srcflags;
 public:
     virtual lvsize_t        GetSize() const { return m_size; }
+    virtual lvsize_t        GetPackedSize() const { return m_srcsize > 0 ? m_srcsize : m_size; }
     virtual const lChar32 * GetName() const { return m_name.empty()?NULL:m_name.c_str(); }
     virtual lUInt32         GetFlags() const { return m_flags; }
     virtual bool            IsContainer() const { return m_is_container; }
