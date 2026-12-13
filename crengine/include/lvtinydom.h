@@ -2827,6 +2827,7 @@ private:
     LVContainerRef _container;
 
     LVHashTable<lUInt32, ListNumberingPropsRef> lists;
+    LVHashTable<lUInt32, int> _listItemCounters; // list item node dataIndex => counter value
 
     LVEmbeddedFontList _fontList;
 
@@ -2891,6 +2892,10 @@ public:
 
     ListNumberingPropsRef getNodeNumberingProps( lUInt32 nodeDataIndex );
     void setNodeNumberingProps( lUInt32 nodeDataIndex, ListNumberingPropsRef v );
+    /// get the counter value remembered for a list item node, returns false if none yet
+    bool getListItemCounter( lUInt32 nodeDataIndex, int & counterValue );
+    void setListItemCounter( lUInt32 nodeDataIndex, int counterValue );
+    /// forget numbering props and list items counters
     void resetNodeNumberingProps();
 #endif
 
