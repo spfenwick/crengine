@@ -11383,7 +11383,11 @@ bool ldomXPointer::getRect(lvRect & rect, bool extended, bool adjusted, int * ct
     if ( finalNode!=NULL ) {
         lvRect rc;
         finalNode->getAbsRect( rc, extended ); // inner=true if extended=true
-        if (rc.height() == 0 && rc.width() > 0) {
+        // (With a partial first rendering, nodes in DocFragments not yet rendered have no
+        // width: their position is the one of the DocFragment placeholder. Don't format
+        // them, as with a null width, this would be slow and use a lot of memory - ie.
+        // when getting the pages of all the page map items.)
+        if (rc.height() == 0 && (rc.width() > 0 || doc->isPartialFirstRender())) {
             rect = rc;
             rect.bottom++;
             return true;
