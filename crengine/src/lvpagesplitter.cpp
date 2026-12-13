@@ -54,7 +54,7 @@ LVRendPageContext::LVRendPageContext(LVRendPageList * pageList, int pageHeight, 
     : callback(NULL), totalFinalBlocks(0)
     , renderedFinalBlocks(0), lastPercent(-1), page_list(pageList), page_h(pageHeight)
     , doc_font_size(docFontSize), gather_lines(gatherLines), current_flow(0), max_flow(0), current_flow_empty(false)
-    , footNotes(64), curr_note(NULL)
+    , footNotes(64), curr_note(NULL), nb_flow_lines(-1)
 {
     if ( callback ) {
         callback->OnFormatStart();
@@ -132,7 +132,7 @@ void LVRendPageContext::enterFootNote( lString32 id )
     curr_note = getOrCreateFootNote( id, true, false ).get();
 }
 
-void LVRendPageContext::enterFootNote( lString32Collection & ids, bool appending )
+void LVRendPageContext::enterFootNote( lString32Collection & ids, bool appending, lUInt32 node_index )
 {
     if ( !page_list )
         return;
@@ -141,6 +141,7 @@ void LVRendPageContext::enterFootNote( lString32Collection & ids, bool appending
         return;
     }
     curr_note = getOrCreateFootNote( ids, appending ).get();
+    curr_note->setNodeIndex( node_index );
     curr_note_id = curr_note->getId();
 }
 
@@ -830,14 +831,14 @@ public:
     LVArray<LVFootNote *> cur_page_seen_footnotes; // footnotes already on this page, to avoid duplicates
     LVArray<LVFootNote *> delayed_footnotes; // footnotes to be displayed on a next page
 
-    PageSplitState2(LVRendPageList * pl, LVPtrVector<LVRendLineInfo> & ls, int pageHeight, int docFontSize)
+    PageSplitState2(LVRendPageList * pl, LVPtrVector<LVRendLineInfo> & ls, int nbLines, int pageHeight, int docFontSize)
         : page_list(pl) // output
         , lines(ls)     // input
         , page_height(pageHeight) // parameters
         , doc_font_size(docFontSize)
     {
         footnote_margin = FOOTNOTE_MARGIN_REM * doc_font_size;
-        nb_lines = lines.length();
+        nb_lines = nbLines;
         prev_page_flow = 0;
         // With FB2 books with a cover, a first page has already been added
         // by ldomDocument::render(), and the first content line's y is not 0
@@ -1142,7 +1143,7 @@ public:
                 if ( note_bottom >= 0 ) {
                     // Some previous lines fitted: add them to current page
                     int note_height = note_bottom - note_top;
-                    cur_page_footnotes.add( LVPageFootNoteInfo( note_top, note_height ) );
+                    cur_page_footnotes.add( LVPageFootNoteInfo( note_top, note_height, note->getNodeIndex() ) );
                     if (cur_page_footnotes_h == 0)
                         cur_page_footnotes_h = footnote_margin;
                     cur_page_footnotes_h += note_height;
@@ -1165,7 +1166,7 @@ public:
         // Add this footnote (or the remaining part of it) to current page
         int note_height = note_bottom - note_top;
         if ( note_height > 0 ) {
-            cur_page_footnotes.add( LVPageFootNoteInfo( note_top, note_height ) );
+            cur_page_footnotes.add( LVPageFootNoteInfo( note_top, note_height, note->getNodeIndex() ) );
             if (cur_page_footnotes_h == 0)
                 cur_page_footnotes_h = footnote_margin;
             cur_page_footnotes_h += note_height;
@@ -1337,14 +1338,13 @@ void LVRendPageContext::split()
         printf("PS: splitting lines into pages, page height=%d\n", page_h);
     #endif
 
+    int lineCount = nb_flow_lines >= 0 ? nb_flow_lines : lines.length();
 #ifndef USE_LEGACY_PAGESPLITTER
-    PageSplitState2 s(page_list, lines, page_h, doc_font_size);
+    PageSplitState2 s(page_list, lines, lineCount, page_h, doc_font_size);
     s.splitToPages();
 
 #else
     PageSplitState s(page_list, page_h, doc_font_size);
-
-    int lineCount = lines.length();
 
     LVRendLineInfo * line = NULL;
     for ( int lindex=0; lindex<lineCount; lindex++ ) {
@@ -1387,6 +1387,7 @@ void LVRendPageContext::Finalize()
     split();
     lines.clear();
     footNotes.clear();
+    nb_flow_lines = -1;
     if ( main_context == this ) {
         main_context = NULL;
     }
@@ -1520,8 +1521,11 @@ void LVRendPageList::replacePages(int old_y, int old_h, LVRendPageList * pages, 
             // Also shift its footnotes, as they are drawn from their own y in the document.
             // This page's fragment may have already been partially rerendered, and won't be
             // again. (No need to bother with the footnotes of the pages before: those already
-            // rerendered only have footnotes from their own fragment, so not shifted.)
+            // rerendered only have footnotes from their own fragment, so not shifted, or
+            // footnotes located elsewhere, relative to their node, so not affected.)
             for ( int j=0; j < pi->footnotes.length(); j++ ) {
+                if ( pi->footnotes[j].node )
+                    continue; // relative to its node: not affected
                 if ( pi->footnotes[j].start >= old_y + old_h )
                     pi->footnotes[j].start += next_pages_shift_y;
             }
