@@ -3970,6 +3970,7 @@ ldomDocument::ldomDocument()
 , _doc_rendering_hash(0)
 , _rerendering_delayed(false)
 , _partial_rerendering_enabled(false)
+, _partial_first_render(false)
 , _loading_frag_chars(0)
 , _loading_frag_blocks(0)
 , _loading_frag_images(0)
@@ -4029,6 +4030,7 @@ ldomDocument::ldomDocument( ldomDocument & doc )
 , _styles_reinit_forced(false)
 , _rerendering_delayed(false)
 , _partial_rerendering_enabled(false)
+, _partial_first_render(false)
 , _loading_frag_chars(0)
 , _loading_frag_blocks(0)
 , _loading_frag_images(0)
@@ -5381,14 +5383,14 @@ bool ldomDocument::parseStyleSheet(lString32 cssFile)
 }
 
 // Support for partial rerendering
-bool ldomDocument::canBePartiallyRerendered() {
+bool ldomDocument::canBePartiallyRerendered( bool check_cache_file ) {
     // We only support documents with DocFragments (epub, chm), as we need a single set of concatenated
     // siblings to be able to do individual partial rerenderings without too much complexity.
     // FB2 unfortunately have 1 main <body> (containing <section>, that would each be interesting
     // to render partially) and up to 2 other <body> for footnotes (where each <section> contains
     // a single footnote). This DOM layout doesn't allow for easy rerendering.
     // For other formats like HTML, we wouldn't know what elements to use as fragments.
-    if ( !hasCacheFile() ) {
+    if ( check_cache_file && !hasCacheFile() ) {
         // If no cache file, we won't be able to render in background
         // and reload from the cache file quickly.
         return false;
@@ -5407,8 +5409,19 @@ bool ldomDocument::canBePartiallyRerendered() {
 }
 
 bool ldomDocument::enablePartialRerendering( bool enable ) {
-    if ( enable && !_partial_rerendering_enabled && canBePartiallyRerendered() && _rendered ) {
+    if ( enable && !_partial_rerendering_enabled && !_rendered && canBePartiallyRerendered(false) ) {
+        // Enabled before the first rendering: the first rendering (in render()) will
+        // only lay out placeholders, and DocFragments will be rendered when drawn.
+        // (A cache file is still required, which LVDocView::Render() creates
+        // before rendering when partial rerendering is enabled: render() will check
+        // and do a full rendering if there is none.)
+        _partial_rerendering_enabled = true;
+    }
+    else if ( enable && !_partial_rerendering_enabled && canBePartiallyRerendered() && _rendered && !_just_rendered_from_cache ) {
         // This needs to be called after the document has been fully rendered once.
+        // (Not if just opened from a cache file: render() has yet to check that its rendering
+        // is valid for the current settings, and updating the hashes below would have it
+        // accepted even if it isn't. This can be called again after render().)
         _partial_rerendering_enabled = true;
         // Remember _nodeStyleHash as it was before enabling partial rendering, and keep using it.
         // If no rendering setting has changed (no partial rerendering needed), ldomDocument::render()
@@ -5437,6 +5450,8 @@ bool ldomDocument::enablePartialRerendering( bool enable ) {
         _rendered_fragments.clear();
         clearPartialFootNotes();
         _nodeStyleHash = 0; // have it recomputed
+        if ( _partial_first_render )
+            did_some_partial_rerenderings = true; // only placeholders, a full rendering is needed
         if ( did_some_partial_rerenderings ) {
             // Some partial rerenderings did happen: the rendering info
             // are inconsistent, a full rerendering is needed.
@@ -5978,6 +5993,140 @@ bool ldomDocument::partialRender( ldomNode * node ) {
     // a cache save, and will soon reload the document from that new cache.
 }
 
+// First rendering when partial rerendering is enabled: don't render anything, but
+// lay out each DocFragment as a placeholder with an estimated height and pages. They
+// are all considered not rendered for the current rendering, and DrawDocument() will
+// have each one partially rendered (replacing its placeholder pages) when drawn.
+void ldomDocument::renderPartialFirst( LVRendPageList * pages, int y0, int width ) {
+    updateRenderContext(); // (this also has no DocFragment considered rendered)
+    _partial_rerendering_fake_node_style_hash = _nodeStyleHash;
+    if ( _nodeDisplayStyleHashInitial == NODE_DISPLAY_STYLE_HASH_UNINITIALIZED ) {
+        // As done after a first full rendering
+        _nodeDisplayStyleHashInitial = _nodeDisplayStyleHash;
+        _hdr.node_displaystyle_hash = _nodeDisplayStyleHashInitial;
+    }
+    _renderedBlockCache.clear();
+    _toc_from_cache_valid = false;
+    m_toc.invalidatePageNumbers();
+    m_pagemap.invalidatePageInfo();
+
+    // Estimates: average glyph width measured on a sample sentence with the default
+    // font, line height of 1.2 font size (scaled by the interline scale factor)
+    int font_size = _def_font->getSize();
+    int line_h = font_size * 12 / 10 * _interlineScaleFactor / INTERLINE_SCALE_FACTOR_NO_SCALE;
+    if ( line_h < 1 )
+        line_h = 1;
+    static const lChar32 * sample = U"The quick brown fox jumps over the lazy dog, and then rests a while.";
+    int sample_len = lStr_len( sample );
+    int sample_w = _def_font->getTextWidth( sample, sample_len );
+    if ( sample_w <= 0 )
+        sample_w = sample_len * font_size / 2;
+    int chars_per_line = (int)((lInt64)width * sample_len / sample_w);
+    if ( chars_per_line < 1 )
+        chars_per_line = 1;
+
+    ldomNode * root = getRootNode();
+    ldomNode * container = root->getChildNode(0);
+    int nb_children = container->getChildCount();
+
+    // Content counts of each DocFragment, gathered while loading (see ldomElementWriter::onBodyExit()):
+    // walking the DocFragments to count them would have all their text decompressed (seconds on
+    // slow devices with large books). Not available when loaded from an older cache file.
+    struct FragCounts { int chars; int blocks; int images; bool set; };
+    LVArray<FragCounts> counts( nb_children, FragCounts{0, 0, 0, false} );
+    {
+        lString8 str = UnicodeToUtf8( getProps()->getStringDef(DOC_PROP_FRAGMENTS_COUNTS, "") );
+        const char * p = str.c_str();
+        int idx, c, b, im, n;
+        while ( sscanf( p, "%d,%d,%d,%d;%n", &idx, &c, &b, &im, &n ) == 4 ) {
+            if ( idx >= 0 && idx < nb_children )
+                counts[idx] = FragCounts{ c, b, im, true };
+            p += n;
+        }
+    }
+
+    int y = 0;
+    for ( int i=0; i < nb_children; i++ ) {
+        ldomNode * frag = container->getChildNode(i);
+        if ( !frag->isElement() )
+            continue;
+        int h = 0;
+        if ( frag->getNodeId() == el_DocFragment && frag->getRendMethod() != erm_invisible ) {
+            int nb_chars = counts[i].chars;
+            int nb_blocks = counts[i].blocks;
+            int nb_images = counts[i].images;
+            ldomNode * node = counts[i].set ? NULL : frag; // no counts: walk the DocFragment
+            while ( node ) {
+                if ( node->isText() ) {
+                    nb_chars += node->getText().length();
+                }
+                else {
+                    if ( node->getNodeId() == el_img || node->getNodeId() == el_image )
+                        nb_images++;
+                    else if ( node->getRendMethod() == erm_final )
+                        nb_blocks++;
+                    if ( node->getChildCount() > 0 ) {
+                        node = node->getChildNode(0);
+                        continue;
+                    }
+                }
+                while ( node && node != frag && node->getNodeIndex() == (int)node->getParentNode()->getChildCount() - 1 )
+                    node = node->getParentNode();
+                if ( !node || node == frag )
+                    break;
+                node = node->getParentNode()->getChildNode( node->getNodeIndex() + 1 );
+            }
+            // Each block: its lines, a partial last line and some margin
+            h = (nb_chars / chars_per_line + nb_blocks * 3 / 2) * line_h + nb_images * _page_height / 3;
+            if ( h < line_h )
+                h = line_h;
+        }
+        RenderRectAccessor fmt( frag );
+        fmt.setX( 0 );
+        fmt.setY( y );
+        fmt.setWidth( width );
+        fmt.setHeight( h );
+        fmt.push();
+        // Placeholder pages (DocFragments start on a new page with the default stylesheets)
+        int page_y = y0 + y;
+        int remaining = h;
+        while ( remaining > 0 ) {
+            int ph = remaining < _page_height ? remaining : _page_height;
+            pages->add( new LVRendPageInfo( page_y, ph, pages->length() ) );
+            page_y += ph;
+            remaining -= ph;
+        }
+        y += h;
+    }
+    {
+        RenderRectAccessor fmt( container );
+        fmt.setX( 0 );
+        fmt.setY( 0 );
+        fmt.setWidth( width );
+        fmt.setHeight( y );
+        fmt.push();
+    }
+    {
+        RenderRectAccessor fmt( root );
+        fmt.setX( 0 );
+        fmt.setY( y0 );
+        fmt.setWidth( width );
+        fmt.setHeight( y );
+        fmt.push();
+    }
+    _rendered = true;
+    _partial_first_render = true;
+    setCacheFileStale(true); // to be saved once a full rendering is done (see updateMap())
+    // An empty page list, as the cache file is expected to have one
+    _pagesData.reset();
+    {
+        LVRendPageList no_pages;
+        no_pages.serialize( _pagesData );
+    }
+    _rerendering_delayed = true;
+    _doc_pages = pages;
+}
+
 bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback, int width, int dy,
                            bool showCover, int y0, font_ref_t def_font, int def_interline_space,
                            CRPropRef props, int usable_left_overflow, int usable_right_overflow )
@@ -6007,6 +6156,44 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
         _styleSheetCache.clear();
     }
     bool was_just_rendered_from_cache = _just_rendered_from_cache; // cleared by checkRenderContext()
+    if ( !_rendered && _partial_rerendering_enabled ) {
+        // First rendering with partial rerendering enabled: if possible, only lay out
+        // placeholders, and render DocFragments when they are drawn.
+        if ( canBePartiallyRerendered() ) {
+            bool context_ok = checkRenderContext();
+            _partial_rerendering_usable_left_overflow = usable_left_overflow;
+            _partial_rerendering_usable_right_overflow = usable_right_overflow;
+            if ( !context_ok ) {
+                // Styles may need a re-init (ie. embedded fonts, cache with another
+                // rendering): only do it for the root node and the DocFragments' parent,
+                // DocFragments will be restyled when partially rendered.
+                getRootNode()->initNodeStyle();
+                getRootNode()->getChildNode(0)->initNodeStyle();
+                resetNodeNumberingProps();
+            }
+            pages->clear();
+            if ( showCover )
+                pages->add( new LVRendPageInfo( _page_height ) );
+            renderPartialFirst( pages, y0, width );
+            {
+                // Flush any pending write to the cache file (at least its header, if it has just
+                // been created): we don't save to it while in a partial first rendering, so it
+                // would otherwise only be flushed at document close time, over the cache file
+                // that a full rendering in a forked process may have saved in the meantime.
+                CRTimerUtil infinite;
+                _cacheFile->flush(false, infinite);
+            }
+            if ( callback ) {
+                callback->OnFormatStart();
+                callback->OnFormatEnd();
+                callback->OnDocumentReady();
+            }
+            return true;
+        }
+        // No cache file (small document): partial rerendering is not possible,
+        // do a full rendering
+        _partial_rerendering_enabled = false;
+    }
     if ( !checkRenderContext() ) {
         // Remember these, in case we later do partial rerenderings
         _partial_rerendering_usable_left_overflow = usable_left_overflow;
@@ -6031,7 +6218,10 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
             // Be sure we don't save a cache with partial rendering stuff: any previous cache (even
             // the one we opened from) will be fine if we are going to reload from it: the DOM will
             // be available, and if the rendering hash doesn't match, a full rerendering will be made.
-            setCacheFileStale(false);
+            // (Not if we were opened with a partial rendering: the cache file doesn't hold the
+            // DOM yet, it will be saved once a full rendering is done, see updateMap().)
+            if ( !_partial_first_render )
+                setCacheFileStale(false);
 
             // We need to init the styles of the root node and the parent node of the DocFragments,
             // so each DocFragment we will partially render can inherit updated styles from it.
@@ -6120,6 +6310,7 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
         }
         _renderedBlockCache.reduceSize(1); // Reduce size to save some checking and trashing time
         setCacheFileStale(true); // new rendering: cache file will be updated
+        _partial_first_render = false;
         _toc_from_cache_valid = false;
         // force recalculation of page numbers (even if not computed in this
         // session, they will be when loaded from cache next session)
@@ -18689,8 +18880,16 @@ bool ldomDocument::openFromCache( CacheLoadingCallback * formatCallback, LVDocVi
         saveToStream(s, "UTF8");
 #endif
     _mapped = true;
-    _rendered = true;
-    _just_rendered_from_cache = true;
+    if ( _hdr.render_style_hash == 0 ) {
+        // Saved after a partial first rendering, without any full rendering:
+        // consider it not rendered
+        _rendered = false;
+        _just_rendered_from_cache = false;
+    }
+    else {
+        _rendered = true;
+        _just_rendered_from_cache = true;
+    }
     _toc_from_cache_valid = true;
     _doc_rendering_hash = _hdr.getRenderingHash();
     // Use cached node_displaystyle_hash as _nodeDisplayStyleHashInitial, as it
@@ -19036,7 +19235,13 @@ ContinuousOperationResult ldomDocument::saveChanges( CRTimerUtil & maxTime, LVDo
         CRLog::trace("ldomDocument::saveChanges() - render info");
         {
             SerialBuf hdrbuf(0,true);
-            if ( !_hdr.serialize(hdrbuf) ) {
+            DocFileHeader hdr = _hdr;
+            if ( _partial_first_render ) {
+                // No full rendering yet: have the rendering from this cache file
+                // be considered invalid when loaded
+                hdr.render_style_hash = 0;
+            }
+            if ( !hdr.serialize(hdrbuf) ) {
                 CRLog::error("Header data serialization is failed");
                 return CR_ERROR;
             } else if ( !_cacheFile->write( CBT_REND_PARAMS, hdrbuf, false ) ) {
@@ -19512,6 +19717,17 @@ ContinuousOperationResult ldomDocument::updateMap(CRTimerUtil & maxTime, LVDocVi
 
     if ( !_cacheFileStale) {
         CRLog::info("No change, cache file update not needed");
+        return CR_DONE;
+    }
+
+    if ( _partial_first_render ) {
+        // Only placeholders, or DocFragments rendered when drawn: not worth saving (and the
+        // DOM is not saved either, for a quicker first page). Don't update the cache file:
+        // a full rendering may have been done in a forked process (as KOReader does) and
+        // saved to it, that we would overwrite. (If no full rendering is done before closing,
+        // the cache file holds nothing valid, and the book is loaded again at next opening.)
+        // Pending writes have been flushed in render(), so closing won't write over it either.
+        CRLog::info("Partial first rendering, cache file not updated");
         return CR_DONE;
     }
     CRLog::info("Updating cache file");
