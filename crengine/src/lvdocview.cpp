@@ -3150,6 +3150,19 @@ void LVDocView::Render(int dx, int dy, LVRendPageList * pages) {
 
         CRLog::debug("Render(width=%d, height=%d, fontSize=%d, currentFontSize=%d, 0 char width=%d)", dx, dy,
                      m_font_size, m_font->getSize(), m_font->getCharWidth('0'));
+		if (!m_swapDone && !m_doc->isRendered() && m_doc->isPartialRerenderingEnabled()) {
+			// First rendering with partial rerendering enabled: it needs a cache file,
+			// that we would otherwise create after rendering: create it now (if the
+			// document is large enough to be cached).
+			int fs = m_doc_props->getIntDef(DOC_PROP_FILE_SIZE, 0);
+			int mfs = m_props->getIntDef(PROP_MIN_FILE_SIZE_TO_CACHE,
+					DOCUMENT_CACHING_SIZE_THRESHOLD);
+			if (fs >= mfs) {
+				CRTimerUtil timeout(100); // 0.1 seconds
+				swapToCache(timeout);
+				m_swapDone = true;
+			}
+		}
 		//CRLog::trace("calling render() for document %08X font=%08X", (unsigned int)m_doc, (unsigned int)m_font.get() );
 		bool did_rerender = m_doc->render(pages, isDocumentOpened() ? m_callback : NULL, dx, dy,
 					m_showCover, m_showCover ? dy + m_pageMargins.bottom * 4 : 0,
@@ -3178,6 +3191,8 @@ void LVDocView::Render(int dx, int dy, LVRendPageList * pages) {
 			m_section_bounds_valid = false;
 			fontMan->gc();
 		}
+		// After a partial first rendering (placeholders only), nothing is saved to the
+		// cache file until a full rendering is done (see ldomDocument::updateMap()).
 		m_is_rendered = true;
 		//CRLog::debug("Making TOC...");
 		//makeToc();
