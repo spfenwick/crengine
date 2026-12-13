@@ -3988,6 +3988,7 @@ ldomDocument::ldomDocument()
 , _footnotes_selection(NULL)
 #endif
 , lists(100)
+, _listItemCounters(100)
 , _parsingDocFragmentIdx(-1)
 {
     _docIndex = ldomNode::registerDocument(this);
@@ -4051,6 +4052,7 @@ ldomDocument::ldomDocument( ldomDocument & doc )
 #endif
 , _container(doc._container)
 , lists(100)
+, _listItemCounters(100)
 , _parsingDocFragmentIdx(-1)
 {
     _docIndex = ldomNode::registerDocument(this);
@@ -5962,6 +5964,8 @@ bool ldomDocument::partialRender( ldomNode * node ) {
     // styleFragment()). This clears the positions of its nodes: not before getting orig_rc.
     _renderedBlockCache.clear();
     node->initNodeRendMethodRecursive();
+    // Forget any list numbering computed with the previous styles
+    resetNodeNumberingProps();
 
     // Render this DocFragment, and build a new pages list (as if this DocFrament was a standalone document)
     _renderedBlockCache.reduceSize(1); // Reduce size to save some checking and trashing time
@@ -22396,6 +22400,14 @@ bool ldomNode::getNodeListMarker( int & counterValue, lString32 & marker, int & 
                 break;
             }
 
+            // Use the value remembered by a previous walk, if any. (We may be called on
+            // alien elements when measuring all siblings: the walks below stop at them,
+            // possibly without having counted all items, so don't remember anything then.)
+            ldomDocument * doc = getDocument();
+            bool is_list_item = s->display == css_d_list_item_block || s->display == css_d_list_item_legacy;
+            if ( is_list_item && doc->getListItemCounter( getDataIndex(), counterValue ) )
+                break;
+
             // See if parent has a valid 'start' attribute.
             // https://www.w3.org/TR/html5/grouping-content.html#the-ol-element
             // "The start attribute, if present, must be a valid integer giving the ordinal value of the first list item."
@@ -22431,40 +22443,44 @@ bool ldomNode::getNodeListMarker( int & counterValue, lString32 & marker, int & 
                 }
             }
 
-            // iterate parent's real children from start up to this node
-            counterValue -= increment;
+            // Iterate all parent's real children, and remember the value of each, so
+            // we don't have to walk again from the start for each of our siblings
+            // (this would be really expensive with lists with thousands of items).
+            int siblingValue = counterValue - increment;
+            bool found = false;
             ldomNode * sibling = parent->getUnboxedFirstChild(true);
             while ( sibling ) {
                 css_style_ref_t cs = sibling->getStyle();
-                if ( cs.isNull() ) { // Should not happen, but let's be sure
-                    if ( sibling == this )
-                        break;
-                    sibling = sibling->getUnboxedNextSibling(true);
-                    continue;
-                }
-                if ( cs->display != css_d_list_item_block && cs->display != css_d_list_item_legacy) {
-                    // Alien element among list item nodes, skip it to not mess numbering
-                    if ( sibling == this ) // Should not happen, but let's be sure
-                        break;
-                    sibling = sibling->getUnboxedNextSibling(true);
-                    continue;
-                }
+                // Skip alien elements among list item nodes, to not mess numbering
+                // (null styles should not happen, but let's be sure)
+                if ( !cs.isNull() && ( cs->display == css_d_list_item_block || cs->display == css_d_list_item_legacy ) ) {
+                    // Count advances irrespective of the list style.
+                    siblingValue += increment;
 
-                // Count advances irrespective of the list style.
-                counterValue += increment;
-
-                // See if it has a 'value' attribute that overrides the incremented value
-                // https://www.w3.org/TR/html5/grouping-content.html#the-li-element
-                // "The value attribute, if present, must be a valid integer giving the ordinal value of the list item."
-                lString32 value = sibling->getAttributeValue(attr_value);
-                if ( !value.empty() ) {
-                    int ivalue;
-                    if ( value.atoi(ivalue) )
-                        counterValue = ivalue;
+                    // See if it has a 'value' attribute that overrides the incremented value
+                    // https://www.w3.org/TR/html5/grouping-content.html#the-li-element
+                    // "The value attribute, if present, must be a valid integer giving the ordinal value of the list item."
+                    lString32 value = sibling->getAttributeValue(attr_value);
+                    if ( !value.empty() ) {
+                        int ivalue;
+                        if ( value.atoi(ivalue) )
+                            siblingValue = ivalue;
+                    }
+                    if ( is_list_item )
+                        doc->setListItemCounter( sibling->getDataIndex(), siblingValue );
                 }
-                if ( sibling == this )
-                    break;
+                if ( sibling == this ) {
+                    counterValue = siblingValue;
+                    found = true;
+                    if ( !is_list_item )
+                        break;
+                }
                 sibling = sibling->getUnboxedNextSibling(true); // skip text nodes
+            }
+            if ( !found ) { // Not among the real children (ie. pseudo element): continue after them
+                counterValue = siblingValue;
+                if ( is_list_item )
+                    doc->setListItemCounter( getDataIndex(), counterValue );
             }
         } while (0);
 
@@ -23378,6 +23394,17 @@ LVImageSourceRef ldomDocument::getObjectImageSource( lString32 refName, ldomNode
 void ldomDocument::resetNodeNumberingProps()
 {
     lists.clear();
+    _listItemCounters.clear();
+}
+
+bool ldomDocument::getListItemCounter( lUInt32 nodeDataIndex, int & counterValue )
+{
+    return _listItemCounters.get(nodeDataIndex, counterValue);
+}
+
+void ldomDocument::setListItemCounter( lUInt32 nodeDataIndex, int counterValue )
+{
+    _listItemCounters.set(nodeDataIndex, counterValue);
 }
 
 ListNumberingPropsRef ldomDocument::getNodeNumberingProps( lUInt32 nodeDataIndex )
