@@ -5399,10 +5399,23 @@ bool ldomDocument::canBePartiallyRerendered( bool check_cache_file ) {
     if ( node ) {
         // We need at least 2 <DocFragment> for partial rerenderings to have some benefit
         if ( node->getChildCount() >= 2 && node->getChildNode(0)->getNodeId() == el_DocFragment ) {
-            return true;
-            // Note: it may happen that the first DocFragment holds only a cover image, and
-            // a second the full book content, which makes partial rerendering quite useless,
-            // but this and similar ugly cases are hard to detect...
+            // It may happen that a single DocFragment holds nearly all the book content, which
+            // makes partial rerendering useless: rendering it takes as long as a full rendering,
+            // that would still have to be done after that - in a forked process, which may need
+            // more memory than available with such books when they are large.
+            // (The counts are gathered while loading, and may be missing with older cache files.)
+            lString8 str = UnicodeToUtf8( getProps()->getStringDef(DOC_PROP_FRAGMENTS_COUNTS, "") );
+            const char * p = str.c_str();
+            int idx, chars, blocks, images, n;
+            lInt64 total_chars = 0;
+            int max_chars = 0;
+            while ( sscanf( p, "%d,%d,%d,%d;%n", &idx, &chars, &blocks, &images, &n ) == 4 ) {
+                total_chars += chars;
+                if ( chars > max_chars )
+                    max_chars = chars;
+                p += n;
+            }
+            return (lInt64)max_chars * 10 <= total_chars * 9; // not more than 90% in a single one
         }
     }
     return false;
