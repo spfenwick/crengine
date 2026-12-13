@@ -3970,6 +3970,9 @@ ldomDocument::ldomDocument()
 , _doc_rendering_hash(0)
 , _rerendering_delayed(false)
 , _partial_rerendering_enabled(false)
+, _loading_frag_chars(0)
+, _loading_frag_blocks(0)
+, _loading_frag_images(0)
 , _partial_rerenderings_count(0)
 , _partial_rerendering_fake_node_style_hash(0)
 , _rendered_fragments(16)
@@ -4028,6 +4031,9 @@ ldomDocument::ldomDocument( ldomDocument & doc )
 , _styles_reinit_forced(false)
 , _rerendering_delayed(false)
 , _partial_rerendering_enabled(false)
+, _loading_frag_chars(0)
+, _loading_frag_blocks(0)
+, _loading_frag_images(0)
 , _partial_rerenderings_count(0)
 , _partial_rerendering_fake_node_style_hash(0)
 , _rendered_fragments(16)
@@ -6684,6 +6690,12 @@ void ldomElementWriter::onBodyEnter()
 {
     _bodyEnterCalled = true;
 #if BUILD_LITE!=1
+    if ( _element && _element->getNodeId() == el_DocFragment ) {
+        // Start counting this DocFragment's content (see onBodyExit())
+        _document->_loading_frag_chars = 0;
+        _document->_loading_frag_blocks = 0;
+        _document->_loading_frag_images = 0;
+    }
     //CRLog::trace("onBodyEnter() for node %04x %s", _element->getDataIndex(), LCSTR(_element->getNodeName()));
     if ( _document->isDefStyleSet() && _element ) {
         _element->initNodeStyle();
@@ -9480,6 +9492,20 @@ void ldomElementWriter::onBodyExit()
 //    }
     _element->initNodeRendMethod();
 
+    // Count the DocFragment's content, for the partial first rendering estimates (see
+    // renderPartialFirst()): the same counts it would otherwise get by walking it
+    lUInt16 id = _element->getNodeId();
+    if ( id == el_img || id == el_image )
+        _document->_loading_frag_images++;
+    else if ( _element->getRendMethod() == erm_final )
+        _document->_loading_frag_blocks++;
+    if ( id == el_DocFragment ) {
+        _document->_loading_frags_counts << fmt::decimal(_element->getNodeIndex())
+            << "," << fmt::decimal(_document->_loading_frag_chars)
+            << "," << fmt::decimal(_document->_loading_frag_blocks)
+            << "," << fmt::decimal(_document->_loading_frag_images) << ";";
+    }
+
     if ( _stylesheetIsSet )
         _document->getStyleSheet()->pop();
 #endif
@@ -9506,6 +9532,9 @@ void ldomElementWriter::onText( const lChar32 * text, int len, lUInt32, bool ins
         }
         lString8 s8 = UnicodeToUtf8(text, len);
         _element->insertChildText(s8, insert_before_last_child);
+#if BUILD_LITE!=1
+        _document->_loading_frag_chars += len; // see onBodyExit()
+#endif
     }
     //logfile << "}";
 }
@@ -9879,6 +9908,12 @@ ldomDocumentWriter::~ldomDocumentWriter()
             // (With some formats, 2 writers are used on the same document: don't have the
             // last one cancel the styles re-init requested below by the first one.)
             _document->updateRenderContext();
+        }
+        if ( !_document->_loading_frags_counts.empty() ) {
+            // Keep the DocFragments content counts (in the cache file too), for
+            // a partial first rendering, now or when reopening from the cache
+            _document->getProps()->setString(DOC_PROP_FRAGMENTS_COUNTS, _document->_loading_frags_counts);
+            _document->_loading_frags_counts.clear();
         }
         _document->dumpStatistics();
         if ( _document->_nodeStylesInvalidIfLoadingReasons ) {
