@@ -1512,6 +1512,14 @@ void LVRendPageList::replacePages(int old_y, int old_h, LVRendPageList * pages, 
         if ( pi->start >= old_y + old_h && !zero_height_page_at_end ) {
             // page fully after
             pi->start += next_pages_shift_y;
+            // Also shift its footnotes, as they are drawn from their own y in the document.
+            // This page's fragment may have already been partially rerendered, and won't be
+            // again. (No need to bother with the footnotes of the pages before: those already
+            // rerendered only have footnotes from their own fragment, so not shifted.)
+            for ( int j=0; j < pi->footnotes.length(); j++ ) {
+                if ( pi->footnotes[j].start >= old_y + old_h )
+                    pi->footnotes[j].start += next_pages_shift_y;
+            }
             pi->index += added_count - remove_count;
             // printf("%d (%d +%d) after, fixed\n", pi->index, pi->start, pi->height);
         }
