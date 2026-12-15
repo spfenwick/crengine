@@ -2751,6 +2751,35 @@ private:
     // mapping of DocFragment node dataIndex to the _doc_rendering_hash that this docFragment is currently rendered for
     LVHashTable<lUInt32, lUInt32> _rendered_fragments;
     LVRendPageList * _doc_pages; // pointer to LVDocView's m_pages
+    // In-page footnotes met when partially rerendering a DocFragment, so they can be shown
+    // in the pages of other DocFragments linking to them.
+    // Like _rendered_fragments, only valid for the current rendering (they are forgotten
+    // by updateRenderContext()).
+    struct PartialFootNote {
+        lString32Collection ids;     // all the ids targetting this footnote
+        LVArray<int> starts;         // lines, with start relative to the footnote node top
+        LVArray<int> heights;
+        LVArray<int> flags;
+        lString32Collection link_ids; // ids linked from its lines (nested footnotes)...
+        LVArray<int> link_lines;      // ... and the index of the line holding each of them
+    };
+    // mapping of footnote node (with -cr-hint: footnote-inpage) dataIndex to its content
+    LVHashTable<lUInt32, PartialFootNote *> _partial_footnotes;
+    // dataIndex of the DocFragments being partially rendered: we may be asked to render others
+    // first (to show their footnotes), which may need the footnotes of these, not yet saved
+    LVHashTable<lUInt32, bool> _rendering_fragments;
+    void clearPartialFootNotes();
+    void savePartialFootNotes( LVRendPageContext & context, ldomNode * flow_container );
+    void addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment );
+    bool addPartialFootNotesOnce( LVRendPageContext & context, ldomNode * fragment, LVHashTable<lUInt32, bool> & seen );
+    bool prepareLinkedFootNotes( ldomNode * fragment );
+public:
+    /// For partial rerendering: where to draw the content of a page footnote
+    /// located in the node 'node_index', 'start' being relative to this node's top:
+    /// gives the nodes to draw (each with DrawDocument()) and the doc_x/doc_y to pass
+    /// to DrawDocument() for all of them
+    bool getFootNoteDrawPosition( lUInt32 node_index, int start, LVArray<ldomNode *> & draw_nodes, int & doc_x, int & doc_y );
+private:
 #endif
 
     lString32 _docStylesheetFileName;
