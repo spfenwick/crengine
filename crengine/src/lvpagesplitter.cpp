@@ -1319,6 +1319,10 @@ public:
             }
             if ( force_new_page || is_last_line ) {
                 flushCurrentPage();
+                // Footnotes just pushed past a forced page break get a footnotes-only page,
+                // as with a partial rerendering of a single DocFragment (below).
+                if ( force_new_page && cur_page_nb_footnotes_lines > 0 && cur_page_nb_lines == 0 )
+                    flushCurrentPage(false);
             }
         }
         // The last flushCurrentPage() may have pushed all the delayed footnotes to a
