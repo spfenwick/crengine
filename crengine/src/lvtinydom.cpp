@@ -5938,10 +5938,13 @@ bool ldomDocument::partialRender( ldomNode * node ) {
     // out as such, so its page-break-before is ensured as with the full rendering (without
     // the ALLOW_PAGE_BREAK_WHEN_NO_CONTENT rendering flag, it would be ignored as at the start
     // of the document, and its collapsed top margin discarded at the top of its first page).
+    // Its margins then collapse with the previous DocFragment's, and it is shifted down by the
+    // resulting margin. If not the last, its collapsed bottom margin is left to the next one.
     bool starts_after_content = node->getNodeIndex() > 0;
+    bool ends_before_content = node->getNodeIndex() < node->getParentNode()->getChildCount() - 1;
     renderBlockElement( context, node, 0, base_y, _page_width, _partial_rerendering_usable_left_overflow,
                         _partial_rerendering_usable_right_overflow, REND_DIRECTION_UNSET, NULL,
-                        getRenderBlockRenderingFlags(), parent_y, starts_after_content );
+                        getRenderBlockRenderingFlags(), parent_y, starts_after_content, ends_before_content );
     _renderedBlockCache.restoreSize(); // Restore original cache size
     savePartialFootNotes( context, getRootNode() ); // (rendered at absolute y)
     addPartialFootNotes( context, node );
@@ -5950,8 +5953,9 @@ bool ldomDocument::partialRender( ldomNode * node ) {
         // have been laid out first (by prepareLinkedFootNotes()), and their footnotes
         // lines have been added by addPartialFootNotes(), relative to their node.
 
-    // Reset this DocFragment relative y to our expected value
-    {
+    // Reset this DocFragment relative y to our expected value (unless shifted down by the
+    // collapsed margin above it).
+    if ( !starts_after_content ) {
         RenderRectAccessor fmt( node );
         fmt.setY( base_rel_y );
         fmt.push();

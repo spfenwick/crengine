@@ -179,10 +179,12 @@ int renderBlockElement( LVRendPageContext & context, ldomNode * enode, int x, in
 ///   right y relative to it
 /// - starts_after_content: the main flow continues some content laid out before (as when partially
 ///   rendering a DocFragment that is not the first): a page break is then not avoided at its start
-///   for not following any content
+///   for not following any content, and enode's top margin collapses as a non-root node's
+/// - ends_before_content: some content follows (as when partially rendering a DocFragment that
+///   is not the last): enode's collapsed bottom margin is left to it, and not included
 int renderBlockElement( LVRendPageContext & context, ldomNode * enode, int x, int y, int width,
         int usable_left_overflow, int usable_right_overflow, int direction, int * baseline, lUInt32 rend_flags,
-        int container_y=0, bool starts_after_content=false );
+        int container_y=0, bool starts_after_content=false, bool ends_before_content=false );
 /// renders table element
 int renderTable( LVRendPageContext & context, ldomNode * element, int x, int y, int width,
                  bool shrink_to_fit, int min_width, int & fitted_width, int direction=REND_DIRECTION_UNSET,
