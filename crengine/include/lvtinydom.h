@@ -2751,26 +2751,38 @@ private:
     // mapping of DocFragment node dataIndex to the _doc_rendering_hash that this docFragment is currently rendered for
     LVHashTable<lUInt32, lUInt32> _rendered_fragments;
     LVRendPageList * _doc_pages; // pointer to LVDocView's m_pages
-    // In-page footnotes met when partially rerendering a DocFragment, so they can be shown
-    // in the pages of other DocFragments linking to them.
-    // Like _rendered_fragments, only valid for the current rendering (they are forgotten
-    // by updateRenderContext()).
+    // In-page footnotes saved when partially rendering or laying out a DocFragment, to be shown in the
+    // pages of those linking to them. Forgotten by updateRenderContext(), as _rendered_fragments.
     struct PartialFootNote {
         lString32Collection ids;     // all the ids targetting this footnote
         struct Line { int start, height, flags; };
         LVArray<Line> lines;         // with start relative to the footnote node top
         lString32Collection link_ids; // ids linked from its lines (nested footnotes)...
         LVArray<int> link_lines;      // ... and the index of the line holding each of them
+        int parent_x;                // absolute x of the parent of the footnote node
+        bool laid_out_alone;         // by layoutFootNotes(), its DocFragment not being rendered
+        PartialFootNote() : parent_x(0), laid_out_alone(false) {}
     };
     // mapping of footnote node (with -cr-hint: footnote-inpage) dataIndex to its content
     LVHashTable<lUInt32, PartialFootNote *, true> _partial_footnotes;
     // dataIndex of the DocFragments being partially rendered: we may be asked to render others
     // first (to show their footnotes), which may need the footnotes of these, not yet saved
     LVHashTable<lUInt32, bool> _rendering_fragments;
-    void savePartialFootNotes( LVRendPageContext & context );
+    // mapping of DocFragment node dataIndex to the _doc_rendering_hash it was styled for (once per rendering)
+    LVHashTable<lUInt32, lUInt32> _styled_fragments;
+    void styleFragment( ldomNode * fragment );
+    void savePartialFootNotes( LVRendPageContext & context, LVHashTable<lUInt32, bool> * wanted=NULL );
     void addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment );
     bool prepareLinkedFootNotes( ldomNode * fragment );
+    void layoutFootNotes( ldomNode * fragment, LVArray<ldomNode *> & targets );
+    // Set only while layoutFootNotes() is laying out some of the footnotes of a DocFragment:
+    // dataIndex of the footnotes (and blocks extending them) not needed, so not laid out
+    LVHashTable<lUInt32, bool> * _skipped_footnotes;
 public:
+    /// For partial rerendering: true if layoutFootNotes() is not laying out this node
+    bool isSkippedFootNote( ldomNode * node ) {
+        return _skipped_footnotes && _skipped_footnotes->get( node->getDataIndex() );
+    }
     /// For partial rerendering: the nodes to draw (each with DrawDocument()), and the doc_x/doc_y for
     /// them, to draw a page footnote located in the node 'node_index' ('start' relative to its top)
     bool getFootNoteDrawPosition( lUInt32 node_index, int start, LVArray<ldomNode *> & draw_nodes, int & doc_x, int & doc_y );
