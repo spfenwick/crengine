@@ -5877,6 +5877,10 @@ private:
     bool avoid_pb_inside_just_toggled_on;  // for specific processing of boundaries
     bool avoid_pb_inside_just_toggled_off;
     bool seen_content_since_page_split; // to avoid consecutive page split when only empty or padding in between
+    // Whether the top node's margins collapse with the content before / after it (when
+    // partially rendering a DocFragment), instead of being pushed as a root node's
+    bool top_node_collapses_before;
+    bool top_node_collapses_after;
     int  last_split_after_flag; // in case we need to adjust upcoming line's flag vs previous line's
     bool in_non_linear_sequence;
     bool in_combining_non_linear_sequence;
@@ -5919,6 +5923,8 @@ public:
         avoid_pb_inside_just_toggled_on(false),
         avoid_pb_inside_just_toggled_off(false),
         seen_content_since_page_split(false),
+        top_node_collapses_before(false),
+        top_node_collapses_after(false),
         last_split_after_flag(RN_SPLIT_AUTO),
         in_non_linear_sequence(false),
         in_combining_non_linear_sequence(false),
@@ -6039,6 +6045,16 @@ public:
     }
     void setSeenContentSincePageSplit() {
         seen_content_since_page_split = true;
+    }
+    void setTopNodeCollapsesMargins( bool before, bool after ) {
+        top_node_collapses_before = before;
+        top_node_collapses_after = after;
+    }
+    bool topNodeCollapsesMarginsBefore() {
+        return top_node_collapses_before;
+    }
+    bool topNodeCollapsesMarginsAfter() {
+        return top_node_collapses_after;
     }
     int getBaselineAbsoluteY(ldomNode * node=NULL) {
         // Quotes from https://www.w3.org/TR/CSS21/visudet.html#propdef-vertical-align
@@ -8710,11 +8726,15 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
     x += dx;
     // printf("width: %d   dx: %d > x: %d\n", width, dx, x);
 
-    bool no_margin_collapse = false;
+    // Whether our top / bottom margins must not collapse with outer margins
+    bool no_margin_collapse_top = false;
+    bool no_margin_collapse_bottom = false;
     if ( flow->getCurrentLevel() == 0 ) {
         // "Margins of the root element's box do not collapse"
         // We'll push it immediately below
-        no_margin_collapse = true;
+        // Except at the ends of a partially rendered DocFragment, as in a full rendering.
+        no_margin_collapse_top = !flow->topNodeCollapsesMarginsBefore();
+        no_margin_collapse_bottom = !flow->topNodeCollapsesMarginsAfter();
     }
     else if ( flow->getCurrentLevel() == 1 && parent && (parent->isEffectiveFloatingBox() ||
                                                parent->isEffectiveBoxingInlineBox()) ) {
@@ -8722,7 +8742,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
         // have to be pushed and not collapse with outer margins so they can
         // get accounted in the float height.
         // (This must be true also with inline-block boxes, but not tested/verified.)
-        no_margin_collapse = true;
+        no_margin_collapse_top = true;
+        no_margin_collapse_bottom = true;
     }
 
     // Ensure page breaks following the rules from:
@@ -8753,7 +8774,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
         flow->advancePastCarriedInitialLetter();
     }
 
-    if ( no_margin_collapse ) {
+    if ( no_margin_collapse_top ) {
         // Push any earlier margin so it does not get collapsed with this one
         flow->pushVerticalMargin();
     }
@@ -8788,7 +8809,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
     fmt.setHeight( 0 ); // will be updated below
     fmt.push();
     // This has to be delayed till now: it may adjust the Y we just setY() above
-    if ( no_margin_collapse ) {
+    if ( no_margin_collapse_top ) {
         flow->pushVerticalMargin();
     }
 
@@ -9157,7 +9178,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                     }
                 }
 
-                if ( no_margin_collapse ) {
+                if ( no_margin_collapse_bottom ) {
                     // Push any earlier margin so it does not get collapsed with this one,
                     // and we get the resulting margin in the height given by leaveBlockLevel().
                     flow->pushVerticalMargin();
@@ -9274,7 +9295,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 }
 
                 flow->addVerticalMargin( enode, margin_bottom, break_after );
-                if ( no_margin_collapse ) {
+                if ( no_margin_collapse_bottom ) {
                     // Push our margin so it does not get collapsed with some later one
                     flow->pushVerticalMargin();
                 }
@@ -9734,7 +9755,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 }
 
                 flow->addVerticalMargin( enode, margin_bottom, break_after );
-                if ( no_margin_collapse ) {
+                if ( no_margin_collapse_bottom ) {
                     // Push our margin so it does not get collapsed with some later one
                     flow->pushVerticalMargin();
                 }
@@ -9762,7 +9783,8 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
 // Entry points for rendering the root node, a table cell or a float
 int renderBlockElement(LVRendPageContext & context, ldomNode * enode, int x, int y, int width,
             int usable_left_overflow, int usable_right_overflow, int direction, int * baseline, lUInt32 rend_flags,
-            int container_y, bool starts_after_content, LVHashTable<lUInt32, bool> * skip_nodes )
+            int container_y, bool starts_after_content, bool ends_before_content,
+            LVHashTable<lUInt32, bool> * skip_nodes )
 {
     if ( BLOCK_RENDERING(rend_flags, ENHANCED) ) {
         // Create a flow state (aka "block formatting context") for the rendering
@@ -9786,7 +9808,14 @@ int renderBlockElement(LVRendPageContext & context, ldomNode * enode, int x, int
             // it anyway), and its collapsed top margin is not discarded.
             flow.setSeenContentSincePageSplit();
         }
+        // Partially rendered DocFragment: if nothing follows, push its collapsed bottom margin
+        // after it, as the root node would.
+        bool collapses_after = starts_after_content || ends_before_content;
+        flow.setTopNodeCollapsesMargins( starts_after_content, collapses_after );
         renderBlockElementEnhanced( &flow, enode, x, width, rend_flags );
+        if ( collapses_after && !ends_before_content ) {
+            flow.pushVerticalMargin();
+        }
         if (baseline != NULL) {
             // (We pass the top node, so it can find the first table row
             // if needed with inline-table.)
