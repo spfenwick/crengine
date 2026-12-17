@@ -5724,7 +5724,7 @@ void ldomDocument::styleFragment( ldomNode * fragment ) {
     _stylesheet.push();
     // applyDocumentStyleSheet(); // not needed (should only do something on FB2)
     fragment->initNodeStyleRecursive(NULL); // (no callback)
-    _styleSheetCache.clear();
+    // (_styleSheetCache is kept for the next partial renderings: see updateRenderContext())
     _stylesheet.pop();
     _styled_fragments.set( idx, _doc_rendering_hash );
 }
@@ -20296,6 +20296,9 @@ bool ldomDocCache::enabled()
 /// save document formatting parameters after render
 void ldomDocument::updateRenderContext()
 {
+    // The book stylesheets parsed and cached by the partial renderings depend on rendering
+    // settings (ie. @media queries, -cr-only-if): forget them when these settings change
+    _styleSheetCache.clear();
     int dx = _page_width;
     int dy = _page_height;
     _nodeStyleHash = 0; // force recalculation by calcStyleHash()
