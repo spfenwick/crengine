@@ -2744,6 +2744,8 @@ private:
     // Support for partial rerendering
     bool _rerendering_delayed; // when render props changed, but no rerendering yet (can be reset by frontend once dealt with)
     bool _partial_rerendering_enabled; // toggable by frontend
+    bool _allow_css_check_cache; // false while styling nodes in an unrendered DocFragment
+    lUInt32 _partial_rerendering_styles_hash; // non-zero hash of stylesheets at full render; 0 once changed
     int  _partial_rerendering_usable_left_overflow;
     int  _partial_rerendering_usable_right_overflow;
     lUInt32 _partial_rerenderings_count;
@@ -2761,16 +2763,26 @@ private:
         LVArray<Line> lines;         // with start relative to the footnote node top
         lString32Collection link_ids; // ids linked from its lines (nested footnotes)...
         LVArray<int> link_lines;      // ... and the index of the line holding each of them
+        LVArray<lUInt32> ext_nodes;  // dataIndex of extend-footnote-inpage siblings laid out with it
+        int parent_x;                // absolute x of the parent of the footnote node
+        bool laid_out_alone;         // by layoutFootNotes(), its DocFragment not being rendered
+        PartialFootNote() : parent_x(0), laid_out_alone(false) {}
     };
     // mapping of footnote node (with -cr-hint: footnote-inpage) dataIndex to its content
     LVHashTable<lUInt32, PartialFootNote *, true> _partial_footnotes;
     // dataIndex of the DocFragments being partially rendered: we may be asked to render others
     // first (to show their footnotes), which may need the footnotes of these, not yet saved
     LVHashTable<lUInt32, bool> _rendering_fragments;
-    void savePartialFootNotes( LVRendPageContext & context );
+    lUInt32 calcPartialRerenderingStylesHash();
+    lUInt32 getNodeCurrentCrHints( ldomNode * node );
+    ldomNode * getFootNoteNodeOf( ldomNode * target, ldomNode * fragment, bool any_rend_method=false, bool current_styles=false );
+    void savePartialFootNotes( LVRendPageContext & context, bool laid_out_alone=false );
     void addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment );
     bool prepareLinkedFootNotes( ldomNode * fragment );
+    bool layoutFootNotes( ldomNode * fragment, LVArray<ldomNode *> & fnodes );
 public:
+    /// whether CSS pseudo-class checks may cache results in RenderRectAccessor
+    inline bool allowCssCheckCache() const { return _allow_css_check_cache; }
     /// For partial rerendering: the nodes to draw (each with DrawDocument()), and the doc_x/doc_y for
     /// them, to draw a page footnote located in the node 'node_index' ('start' relative to its top)
     bool getFootNoteDrawPosition( lUInt32 node_index, int start, LVArray<ldomNode *> & draw_nodes, int & doc_x, int & doc_y );

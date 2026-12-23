@@ -5894,6 +5894,7 @@ private:
     int  vm_max_positive_margin;
     int  vm_max_negative_margin;
     int  vm_back_usable_as_margin; // previously moved vertical space where next margin could be accounted in
+    LVHashTable<lUInt32, lUInt8> * layout_filter; // optional whitelist for selective footnote layout
 
 public:
     FlowState( LVRendPageContext & ctx, int width, int usable_left_overflow, int usable_right_overflow,
@@ -5932,7 +5933,8 @@ public:
         vm_active_pb_flag(RN_SPLIT_AUTO),
         vm_max_positive_margin(0),
         vm_max_negative_margin(0),
-        vm_back_usable_as_margin(0)
+        vm_back_usable_as_margin(0),
+        layout_filter(NULL)
         {
             is_main_flow = context.getPageList() != NULL;
             if ( context.wantsLines() ) {
@@ -5965,6 +5967,12 @@ public:
 
     bool isMainFlow() {
         return is_main_flow;
+    }
+    void setLayoutFilter( LVHashTable<lUInt32, lUInt8> * filter ) {
+        layout_filter = filter;
+    }
+    LVHashTable<lUInt32, lUInt8> * getLayoutFilter() {
+        return layout_filter;
     }
     int getDirection() {
         return direction;
@@ -9028,9 +9036,13 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
                 }
 
                 // recurse all sub-blocks for blocks
+                LVHashTable<lUInt32, lUInt8> * layout_filter = flow->getLayoutFilter();
+                bool filter_children = layout_filter && layout_filter->get( enode->getDataIndex() ) == 1;
                 int cnt = enode->getChildCount();
                 for (int i=0; i<cnt; i++) {
                     ldomNode * child = enode->getChildNode( i );
+                    if ( filter_children && (!child->isElement() || !layout_filter->get( child->getDataIndex() )) )
+                        continue;
                     if ( child->isText() ) {
                         // We may occasionally let empty text nodes among block elements,
                         // just skip them
@@ -9752,7 +9764,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
 // Entry points for rendering the root node, a table cell or a float
 int renderBlockElement(LVRendPageContext & context, ldomNode * enode, int x, int y, int width,
             int usable_left_overflow, int usable_right_overflow, int direction, int * baseline, lUInt32 rend_flags,
-            int container_y, bool starts_after_content )
+            int container_y, bool starts_after_content, LVHashTable<lUInt32, lUInt8> * layout_filter )
 {
     if ( BLOCK_RENDERING(rend_flags, ENHANCED) ) {
         // Create a flow state (aka "block formatting context") for the rendering
@@ -9762,6 +9774,9 @@ int renderBlockElement(LVRendPageContext & context, ldomNode * enode, int x, int
         // in a float, etc...)
         FlowState flow( context, width, usable_left_overflow, usable_right_overflow, rend_flags,
                                 direction, TextLangMan::getLangNodeIndex(enode) );
+        if ( layout_filter ) {
+            flow.setLayoutFilter( layout_filter );
+        }
         flow.moveDown(y);
         flow.setCurrentLevelAbsoluteY(container_y); // enode's y will be relative to this
         if (baseline != NULL) {

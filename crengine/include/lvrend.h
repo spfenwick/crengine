@@ -180,9 +180,12 @@ int renderBlockElement( LVRendPageContext & context, ldomNode * enode, int x, in
 /// - starts_after_content: the main flow continues some content laid out before (as when partially
 ///   rendering a DocFragment that is not the first): a page break is then not avoided at its start
 ///   for not following any content
+/// - layout_filter: optional whitelist for enhanced rendering (partial rerendering footnote layout):
+///   blocks mapped to 1 recurse only into children present in the map; blocks mapped to 2 lay out in full
 int renderBlockElement( LVRendPageContext & context, ldomNode * enode, int x, int y, int width,
         int usable_left_overflow, int usable_right_overflow, int direction, int * baseline, lUInt32 rend_flags,
-        int container_y=0, bool starts_after_content=false );
+        int container_y=0, bool starts_after_content=false,
+        LVHashTable<lUInt32, lUInt8> * layout_filter=NULL );
 /// renders table element
 int renderTable( LVRendPageContext & context, ldomNode * element, int x, int y, int width,
                  bool shrink_to_fit, int min_width, int & fitted_width, int direction=REND_DIRECTION_UNSET,
