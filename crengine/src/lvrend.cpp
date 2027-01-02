@@ -5894,7 +5894,7 @@ private:
     int  vm_max_positive_margin;
     int  vm_max_negative_margin;
     int  vm_back_usable_as_margin; // previously moved vertical space where next margin could be accounted in
-    LVHashTable<lUInt32, bool> * skip_nodes; // optional set of nodes to skip (partial rerendering footnotes)
+    LVHashTable<lUInt32, bool> * only_footnotes; // when set, the only in-page footnotes to lay out (partial rerendering)
 
 public:
     FlowState( LVRendPageContext & ctx, int width, int usable_left_overflow, int usable_right_overflow,
@@ -5934,7 +5934,7 @@ public:
         vm_max_positive_margin(0),
         vm_max_negative_margin(0),
         vm_back_usable_as_margin(0),
-        skip_nodes(NULL)
+        only_footnotes(NULL)
         {
             is_main_flow = context.getPageList() != NULL;
             if ( context.wantsLines() ) {
@@ -5968,11 +5968,18 @@ public:
     bool isMainFlow() {
         return is_main_flow;
     }
-    void setSkipNodes( LVHashTable<lUInt32, bool> * nodes ) {
-        skip_nodes = nodes;
+    void setOnlyFootNotes( LVHashTable<lUInt32, bool> * nodes ) {
+        only_footnotes = nodes;
     }
-    bool isSkippedNode( ldomNode * node ) {
-        return skip_nodes && skip_nodes->get( node->getDataIndex() );
+    bool isUnneededFootNote( ldomNode * node, css_style_rec_t * style ) {
+        if ( !only_footnotes || !( STYLE_HAS_CR_HINT(style, FOOTNOTE_INPAGE) || STYLE_HAS_CR_HINT(style, EXTEND_FOOTNOTE_INPAGE) ) )
+            return false;
+        // It is needed too when inside a needed footnote
+        for ( ldomNode * n = node; n && !n->isRoot(); n = n->getParentNode() ) {
+            if ( only_footnotes->get( n->getDataIndex() ) && STYLE_HAS_CR_HINT(n->getStyle(), FOOTNOTE_INPAGE) )
+                return false;
+        }
+        return !only_footnotes->get( node->getDataIndex() );
     }
     int getDirection() {
         return direction;
@@ -7759,10 +7766,10 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
         return;
     if ( enode->getNodeId() == el_DocFragment )
         flow->getPageContext()->newFragment(); // for the page splitter to keep footnotes in their DocFragment
-    if ( flow->isSkippedNode(enode) ) // partial rerendering: not needed
-        return;
 
     css_style_ref_t style = enode->getStyle();
+    if ( flow->isUnneededFootNote(enode, style.get()) )
+        return;
     lUInt16 nodeElementId = enode->getEffectiveNodeId();
     ldomNode * parent = enode->getParentNode();
 
@@ -9762,7 +9769,7 @@ void renderBlockElementEnhanced( FlowState * flow, ldomNode * enode, int x, int 
 // Entry points for rendering the root node, a table cell or a float
 int renderBlockElement(LVRendPageContext & context, ldomNode * enode, int x, int y, int width,
             int usable_left_overflow, int usable_right_overflow, int direction, int * baseline, lUInt32 rend_flags,
-            int container_y, bool starts_after_content, LVHashTable<lUInt32, bool> * skip_nodes )
+            int container_y, bool starts_after_content, LVHashTable<lUInt32, bool> * only_footnotes )
 {
     if ( BLOCK_RENDERING(rend_flags, ENHANCED) ) {
         // Create a flow state (aka "block formatting context") for the rendering
@@ -9772,8 +9779,8 @@ int renderBlockElement(LVRendPageContext & context, ldomNode * enode, int x, int
         // in a float, etc...)
         FlowState flow( context, width, usable_left_overflow, usable_right_overflow, rend_flags,
                                 direction, TextLangMan::getLangNodeIndex(enode) );
-        if ( skip_nodes ) {
-            flow.setSkipNodes( skip_nodes );
+        if ( only_footnotes ) {
+            flow.setOnlyFootNotes( only_footnotes );
         }
         flow.moveDown(y);
         flow.setCurrentLevelAbsoluteY(container_y); // enode's y will be relative to this

@@ -1071,7 +1071,7 @@ public:
     /// init render method for this node only (children should already have rend method set)
     void initNodeRendMethod();
     /// init render method for the whole subtree
-    void initNodeRendMethodRecursive( LVHashTable<lUInt32, bool> * skip=NULL );
+    void initNodeRendMethodRecursive();
     /// init render method for the whole subtree
     void initNodeStyleRecursive( LVDocViewCallback * progressCallback );
 
@@ -2748,11 +2748,17 @@ private:
     int  _partial_rerendering_usable_right_overflow;
     lUInt32 _partial_rerenderings_count;
     lUInt32 _partial_rerendering_fake_node_style_hash;
-    // mapping of DocFragment node dataIndex to the _doc_rendering_hash that this docFragment is currently rendered for
-    LVHashTable<lUInt32, lUInt32> _rendered_fragments;
+    // state of each DocFragment (by dataIndex); cleared by render() when rendering settings change
+    enum {
+        FRAGMENT_TO_RENDER = 0, // (default when not in the table)
+        FRAGMENT_STYLED,        // styles are up to date, but still to be rendered
+        FRAGMENT_RENDERING,     // may ask for others to be rendered first, to show their footnotes
+        FRAGMENT_RENDERED
+    };
+    LVHashTable<lUInt32, int> _fragment_states;
     LVRendPageList * _doc_pages; // pointer to LVDocView's m_pages
     // In-page footnotes saved when partially rerendering a DocFragment, to show in other
-    // DocFragments linking to them. Forgotten by updateRenderContext(), like _rendered_fragments.
+    // DocFragments linking to them. Forgotten when _fragment_states is cleared.
     struct PartialFootNote {
         lString32Collection ids;     // all the ids targetting this footnote
         struct Line { int start, height, flags; };
@@ -2765,15 +2771,6 @@ private:
     };
     // mapping of footnote node (with -cr-hint: footnote-inpage) dataIndex to its content
     LVHashTable<lUInt32, PartialFootNote *, true> _partial_footnotes;
-    // dataIndex of the DocFragments being partially rendered: we may be asked to render others
-    // first (to show their footnotes), which may need the footnotes of these, not yet saved
-    LVHashTable<lUInt32, bool> _rendering_fragments;
-    // mapping of DocFragment node dataIndex to the _doc_rendering_hash it was styled for (once per rendering)
-    LVHashTable<lUInt32, lUInt32> _styled_fragments;
-    // The -cr-hint of nodes not restyled yet are still right: nothing they may depend on (stylesheet,
-    // flags, rendering flags, font size, DPI, and page size with @media) has changed since the last full rendering
-    bool _cr_hints_valid;
-    lUInt32 _cr_hints_hash;
     void styleFragment( ldomNode * fragment );
     void savePartialFootNotes( LVRendPageContext & context, LVHashTable<lUInt32, bool> * wanted=NULL );
     void addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment );
