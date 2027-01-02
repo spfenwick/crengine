@@ -5440,78 +5440,6 @@ bool ldomDocument::enablePartialRerendering( bool enable ) {
     return _partial_rerendering_enabled;
 }
 
-static ldomNode * getDocFragmentOf( ldomNode * node ) {
-    while ( node && !node->isRoot() ) {
-        if ( node->isElement() && node->getNodeId() == el_DocFragment )
-            return node;
-        node = node->getParentNode();
-    }
-    return NULL;
-}
-
-// Outermost node in 'fragment' enclosing 'target' with -cr-hint: footnote-inpage, or (if target
-// is inside an -cr-hint: extend-footnote-inpage block) the preceding footnote-inpage block it
-// extends. 'any_rend_method' also includes nodes that were inline or hidden in the previous rendering.
-static ldomNode * getFootNoteNodeOf( ldomNode * target, ldomNode * fragment, bool any_rend_method=false ) {
-    ldomNode * fnode = NULL;
-    for ( ldomNode * n = target; n && n != fragment && !n->isRoot(); n = n->getParentNode() ) {
-        if ( !n->isElement() )
-            continue;
-        if ( !any_rend_method && ( n->getRendMethod() == erm_inline || n->getRendMethod() == erm_invisible ) )
-            continue;
-        css_style_ref_t ts = n->getStyle();
-        if ( ts.isNull() )
-            continue;
-        if ( STYLE_HAS_CR_HINT(ts, FOOTNOTE_INPAGE) ) {
-            fnode = n;
-        }
-        else if ( STYLE_HAS_CR_HINT(ts, EXTEND_FOOTNOTE_INPAGE)
-                  && BLOCK_RENDERING(target->getDocument()->getRenderBlockRenderingFlags(), ENHANCED) ) {
-            for ( ldomNode * prev = n->getUnboxedPrevSibling(true); prev; prev = prev->getUnboxedPrevSibling(true) ) {
-                css_style_ref_t ps = prev->getStyle();
-                if ( ps.isNull() )
-                    break;
-                if ( STYLE_HAS_CR_HINT(ps, FOOTNOTE_INPAGE) ) {
-                    if ( any_rend_method || ( prev->getRendMethod() != erm_inline && prev->getRendMethod() != erm_invisible ) )
-                        fnode = prev;
-                    break;
-                }
-                if ( !STYLE_HAS_CR_HINT(ps, EXTEND_FOOTNOTE_INPAGE) )
-                    break;
-            }
-        }
-        // Footnotes in (or being) a table cell are not shown in-page, even by a full rendering
-        if ( ts->display == css_d_table_cell )
-            fnode = NULL;
-    }
-    return fnode;
-}
-
-static ldomNode * findNodeById( ldomDocument * doc, const lChar32 * id ) {
-    lUInt32 idx = doc->findAttrValueIndex( id ); // (not getElementById(), which adds unknown ids)
-    return idx != (lUInt32)-1 ? doc->getNodeById( idx ) : NULL;
-}
-
-// Whether 'fnode' is extended by a following block (-cr-hint: extend-footnote-inpage)
-static bool hasFootNoteExtension( ldomNode * fnode ) {
-    ldomNode * next = fnode->getUnboxedNextSibling(true);
-    if ( !next )
-        return false;
-    css_style_ref_t style = next->getStyle();
-    return !style.isNull() && STYLE_HAS_CR_HINT(style, EXTEND_FOOTNOTE_INPAGE)
-                           && !STYLE_HAS_CR_HINT(style, FOOTNOTE_INPAGE);
-}
-
-static ldomNode * getHrefTarget( ldomDocument * doc, ldomNode * a ) {
-    lString32 href = a->getAttributeValue(LXML_NS_ANY, attr_href);
-    if ( href.length() < 2 || href.firstChar() != '#' )
-        return NULL;
-    css_style_ref_t style = a->getStyle();
-    if ( !style.isNull() && STYLE_HAS_CR_HINT(style, NOTEREF_IGNORE) )
-        return NULL;
-    return findNodeById( doc, href.c_str() + 1 );
-}
-
 // Calls fn(a) for each <a href> element inside 'top'
 template <typename Fn> static void forEachLink( ldomNode * node, Fn & fn ) {
     if ( node->getNodeId() == el_a && node->hasAttribute(LXML_NS_ANY, attr_href) )
@@ -5532,8 +5460,8 @@ void ldomDocument::savePartialFootNotes( LVRendPageContext & context, LVHashTabl
         LVFootNote * note = p->value.get();
         if ( !note || note->empty() )
             continue; // a link to a footnote whose content was not met here
-        ldomNode * target = findNodeById( this, p->key.c_str() );
-        ldomNode * fnode = target ? getFootNoteNodeOf( target, getDocFragmentOf(target) ) : NULL;
+        ldomNode * target = findElementById( p->key.c_str() );
+        ldomNode * fnode = target ? target->getInPageFootNoteNode() : NULL;
         if ( !fnode )
             continue;
         if ( wanted && !wanted->get( fnode->getDataIndex() ) )
@@ -5583,11 +5511,11 @@ void ldomDocument::addPartialFootNotes( LVRendPageContext & context, ldomNode * 
             LVFootNote * note = p->value.get();
             if ( !note || note->isActual() || !note->empty() )
                 continue; // its content was met here
-            ldomNode * target = findNodeById( this, p->key.c_str() );
-            ldomNode * target_frag = target ? getDocFragmentOf( target ) : NULL;
+            ldomNode * target = findElementById( p->key.c_str() );
+            ldomNode * target_frag = target ? target->getParentDocFragment() : NULL;
             if ( !target_frag || target_frag == fragment )
                 continue;
-            ldomNode * fnode = getFootNoteNodeOf( target, target_frag );
+            ldomNode * fnode = target->getInPageFootNoteNode();
             if ( !fnode || seen.get( fnode->getDataIndex() ) )
                 continue;
             seen.set( fnode->getDataIndex(), true );
@@ -5635,11 +5563,14 @@ bool ldomDocument::layoutFootNotes( ldomNode * fragment, LVArray<ldomNode *> & t
         return false; // with legacy rendering, laying out table cells changes their styles
     LVHashTable<lUInt32, bool> wanted( 64 );  // link targets and their ancestors
     for ( int i=0; i < targets.length(); i++ ) {
-        if ( getDocFragmentOf( targets[i] ) != fragment )
+        if ( targets[i]->getParentDocFragment() != fragment )
             continue;
-        ldomNode * fnode = getFootNoteNodeOf( targets[i], fragment, true );
-        if ( fnode && hasFootNoteExtension( fnode ) )
-            return false; // render whole fragment when a wanted footnote is extended
+        ldomNode * fnode = targets[i]->getInPageFootNoteNode(true);
+        ldomNode * next = fnode ? fnode->getUnboxedNextSibling(true) : NULL;
+        css_style_ref_t next_style = next ? next->getStyle() : css_style_ref_t();
+        if ( !next_style.isNull() && STYLE_HAS_CR_HINT(next_style, EXTEND_FOOTNOTE_INPAGE)
+                                  && !STYLE_HAS_CR_HINT(next_style, FOOTNOTE_INPAGE) )
+            return false; // render whole fragment when a wanted footnote is extended by a following block
         for ( ldomNode * n = targets[i]; n != fragment; n = n->getParentNode() )
             wanted.set( n->getDataIndex(), true );
     }
@@ -5676,16 +5607,22 @@ bool ldomDocument::prepareLinkedFootNotes( ldomNode * fragment ) {
     LVArray<ldomNode *> fnodes_to_follow;
     LVHashTable<lUInt32, bool> followed( 64 );
     auto handleLink = [&]( ldomNode * a ) {
-        ldomNode * target = getHrefTarget( this, a );
-        ldomNode * target_frag = target ? getDocFragmentOf( target ) : NULL;
+        lString32 href = a->getAttributeValue(LXML_NS_ANY, attr_href);
+        if ( href.length() < 2 || href.firstChar() != '#' )
+            return;
+        css_style_ref_t style = a->getStyle();
+        if ( !style.isNull() && STYLE_HAS_CR_HINT(style, NOTEREF_IGNORE) )
+            return;
+        ldomNode * target = findElementById( href.c_str() + 1 );
+        ldomNode * target_frag = target ? target->getParentDocFragment() : NULL;
         if ( !target_frag || target_frag == fragment )
             return;
         if ( target == target_frag )
             return; // a link to a whole file (ie. from a ToC): not a footnote, no need to style it
-        if ( !getFootNoteNodeOf( target, target_frag, true ) )
+        if ( !target->getInPageFootNoteNode(true) )
             return; // not a footnote with the previous styles: don't style its DocFragment to check with the new ones
         styleFragment( target_frag ); // (once per rendering)
-        ldomNode * fnode = getFootNoteNodeOf( target, target_frag, true );
+        ldomNode * fnode = target->getInPageFootNoteNode(true);
         if ( !fnode )
             return;
         if ( !followed.get( fnode->getDataIndex() ) ) {
@@ -5723,7 +5660,7 @@ ldomNode * ldomDocument::getFootNoteDrawPosition( lUInt32 node_index, int start,
     ldomNode * fnode = getTinyNode( node_index );
     if ( !fnode || !fnode->isElement() )
         return NULL;
-    ldomNode * frag = getDocFragmentOf( fnode );
+    ldomNode * frag = fnode->getParentDocFragment();
     if ( frag && _fragment_states.get(frag->getDataIndex()) != FRAGMENT_RENDERED ) {
         PartialFootNote * pfn = _partial_footnotes.get( node_index );
         if ( !pfn )
@@ -21850,6 +21787,55 @@ ldomNode * ldomNode::getUnboxedNextSibling( bool skip_text_nodes, lUInt16 except
     }
     return NULL;
 }
+
+#if BUILD_LITE!=1
+ldomNode * ldomNode::getParentDocFragment()
+{
+    for ( ldomNode * n = this; n && !n->isRoot(); n = n->getParentNode() ) {
+        if ( n->isElement() && n->getNodeId() == el_DocFragment )
+            return n;
+    }
+    return NULL;
+}
+
+ldomNode * ldomNode::getInPageFootNoteNode( bool any_rend_method )
+{
+    ldomNode * fnode = NULL;
+    for ( ldomNode * n = this; n && !n->isRoot(); n = n->getParentNode() ) {
+        if ( !n->isElement() )
+            continue;
+        if ( n->getNodeId() == el_DocFragment )
+            break;
+        if ( !any_rend_method && ( n->getRendMethod() == erm_inline || n->getRendMethod() == erm_invisible ) )
+            continue;
+        css_style_ref_t ts = n->getStyle();
+        if ( ts.isNull() )
+            continue;
+        if ( STYLE_HAS_CR_HINT(ts, FOOTNOTE_INPAGE) ) {
+            fnode = n;
+        }
+        else if ( STYLE_HAS_CR_HINT(ts, EXTEND_FOOTNOTE_INPAGE)
+                  && BLOCK_RENDERING(getDocument()->getRenderBlockRenderingFlags(), ENHANCED) ) {
+            for ( ldomNode * prev = n->getUnboxedPrevSibling(true); prev; prev = prev->getUnboxedPrevSibling(true) ) {
+                css_style_ref_t ps = prev->getStyle();
+                if ( ps.isNull() )
+                    break;
+                if ( STYLE_HAS_CR_HINT(ps, FOOTNOTE_INPAGE) ) {
+                    if ( any_rend_method || ( prev->getRendMethod() != erm_inline && prev->getRendMethod() != erm_invisible ) )
+                        fnode = prev;
+                    break;
+                }
+                if ( !STYLE_HAS_CR_HINT(ps, EXTEND_FOOTNOTE_INPAGE) )
+                    break;
+            }
+        }
+        // Footnotes in (or being) a table cell are not shown in-page, even by a full rendering
+        if ( ts->display == css_d_table_cell )
+            fnode = NULL;
+    }
+    return fnode;
+}
+#endif
 
 ldomNode * ldomNode::getUnboxedPrevSibling( bool skip_text_nodes, lUInt16 exceptBoxingNodeId ) const
 {

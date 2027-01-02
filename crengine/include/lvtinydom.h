@@ -1332,6 +1332,14 @@ public:
     ldomNode * getUnboxedLastChild( bool skip_text_nodes=false, lUInt16 exceptBoxingNodeId=0 ) const;
     ldomNode * getUnboxedPrevSibling( bool skip_text_nodes=false, lUInt16 exceptBoxingNodeId=0 ) const;
     ldomNode * getUnboxedNextSibling( bool skip_text_nodes=false, lUInt16 exceptBoxingNodeId=0 ) const;
+
+#if BUILD_LITE!=1
+    /// returns the DocFragment this node is or is in, NULL if none
+    ldomNode * getParentDocFragment();
+    /// returns the outermost in-page footnote holding this node (or extended by a block holding it), or NULL
+    /// any_rend_method: also consider nodes that were inline or hidden in the previous rendering
+    ldomNode * getInPageFootNoteNode( bool any_rend_method=false );
+#endif
 };
 
 
@@ -1545,6 +1553,12 @@ public:
         lUInt32 attrValueId = getAttrValueIndex( id );
         ldomNode * node = getNodeById( attrValueId );
         return node;
+    }
+    /// get element by id attribute value (without registering this value when it is unknown)
+    inline ldomNode * findElementById( const lChar32 * id )
+    {
+        lUInt32 attrValueId = findAttrValueIndex( id );
+        return attrValueId != (lUInt32)-1 ? getNodeById( attrValueId ) : NULL;
     }
     /// returns root element
     ldomNode * getRootNode();
