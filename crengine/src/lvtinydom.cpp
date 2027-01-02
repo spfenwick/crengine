@@ -3951,6 +3951,112 @@ ldomNode * lxmlDocBase::getRootNode()
     return getTinyNode(17);
 }
 
+#if BUILD_LITE!=1
+// Support for partial rerendering: when rendering settings change, only the DocFragments being drawn
+// are rerendered (and the in-page footnotes they link to, when located in other DocFragments),
+// until the frontend gets a full rerendering done in the background.
+// Everything specific to it is in here: a ldomDocument owns one, and forwards to it.
+class PartialRenderingState
+{
+private:
+    ldomDocument * _doc;
+    bool _rerendering_delayed; // when render props changed, but no rerendering yet (can be reset by frontend once dealt with)
+    bool _partial_rerendering_enabled; // toggable by frontend
+    int  _partial_rerendering_usable_left_overflow;
+    int  _partial_rerendering_usable_right_overflow;
+    lUInt32 _partial_rerenderings_count;
+    lUInt32 _partial_rerendering_fake_node_style_hash;
+    // state of each DocFragment (by dataIndex); cleared when rendering settings change
+    enum {
+        FRAGMENT_TO_RENDER = 0, // (default when not in the table)
+        FRAGMENT_STYLED,        // styles are up to date, but still to be rendered
+        FRAGMENT_RENDERING,     // may ask for others to be rendered first, to show their footnotes
+        FRAGMENT_RENDERED
+    };
+    LVHashTable<lUInt32, int> _fragment_states;
+    LVRendPageList * _doc_pages; // pointer to LVDocView's m_pages
+    // In-page footnotes saved when partially rerendering a DocFragment, to show in other
+    // DocFragments linking to them. Forgotten when _fragment_states is cleared.
+    struct PartialFootNote {
+        lString32Collection ids;     // all the ids targetting this footnote
+        struct Line { int start, height, flags; };
+        LVArray<Line> lines;         // with start relative to the footnote node top
+        lString32Collection link_ids; // ids linked from its lines (nested footnotes)...
+        LVArray<int> link_lines;      // ... and the index of the line holding each of them
+        int parent_x;                // absolute x of the parent of the footnote node
+        bool laid_out_alone;         // by layoutFootNotes(), its DocFragment not being rendered
+        PartialFootNote() : parent_x(0), laid_out_alone(false) {}
+    };
+    // mapping of footnote node (with -cr-hint: footnote-inpage) dataIndex to its content
+    LVHashTable<lUInt32, PartialFootNote *, true> _partial_footnotes;
+
+    // Calls fn(a) for each <a href> element inside 'top'
+    template <typename Fn> static void forEachLink( ldomNode * node, Fn & fn ) {
+        if ( node->getNodeId() == el_a && node->hasAttribute(LXML_NS_ANY, attr_href) )
+            fn( node );
+        for ( int i=0; i < (int)node->getChildCount(); i++ ) {
+            ldomNode * child = node->getChildNode(i);
+            if ( child->isElement() )
+                forEachLink( child, fn );
+        }
+    }
+    void styleFragment( ldomNode * fragment );
+    void savePartialFootNotes( LVRendPageContext & context, LVHashTable<lUInt32, bool> * wanted=NULL );
+    void addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment );
+    bool prepareLinkedFootNotes( ldomNode * fragment );
+    bool layoutFootNotes( ldomNode * fragment, LVArray<ldomNode *> & targets );
+
+public:
+    PartialRenderingState( ldomDocument * doc )
+    : _doc(doc)
+    , _rerendering_delayed(false)
+    , _partial_rerendering_enabled(false)
+    , _partial_rerendering_usable_left_overflow(0)
+    , _partial_rerendering_usable_right_overflow(0)
+    , _partial_rerenderings_count(0)
+    , _partial_rerendering_fake_node_style_hash(0)
+    , _fragment_states(16)
+    , _doc_pages(NULL)
+    , _partial_footnotes(64)
+    { }
+
+    // See the ldomDocument methods with the same names
+    bool canBePartiallyRerendered();
+    bool enablePartialRerendering( bool enable );
+    bool isPartialRerenderingEnabled() { return _partial_rerendering_enabled; }
+    lUInt32 getPartialRerenderingsCount() { return _partial_rerenderings_count; }
+    bool isRerenderingDelayed( bool reset ) {
+        bool rerendering_delayed = _rerendering_delayed;
+        if ( _rerendering_delayed && reset ) {
+            _rerendering_delayed = false;
+        }
+        return rerendering_delayed;
+    }
+    bool partialRender( ldomNode * node );
+    bool partialRenderAt( int y );
+    ldomNode * getFootNoteDrawPosition( lUInt32 node_index, int start, int & doc_x, int & doc_y );
+
+    // Used by ldomDocument::render()
+    void setUsableOverflows( int left, int right ) {
+        _partial_rerendering_usable_left_overflow = left;
+        _partial_rerendering_usable_right_overflow = right;
+    }
+    void settingsChanged( LVRendPageList * pages ) {
+        // Forget the partial renderings and their footnotes: going back to earlier settings (ie. rotating
+        // back) gives the same _doc_rendering_hash, but these footnotes may have been laid out since.
+        _fragment_states.clear();
+        _partial_footnotes.clear();
+        // Let frontend know some partial rerenderings is needed, so it can trigger drawing
+        // of the current page and get the current DocFragment partially rerendered.
+        _rerendering_delayed = true;
+        // A partial rerendering will update LVDocView's m_pages in-place: keep it reachable.
+        _doc_pages = pages;
+    }
+    // Used when computing the document style hash (see enablePartialRerendering())
+    lUInt32 getFakeNodeStyleHash() { return _partial_rerendering_fake_node_style_hash; }
+};
+#endif
+
 ldomDocument::ldomDocument()
 : lxmlDocBase(DEF_DOC_DATA_BUFFER_SIZE)
 , m_toc(this)
@@ -3967,13 +4073,7 @@ ldomDocument::ldomDocument()
 , _toc_from_cache_valid(false)
 , _warnings_seen_bitmap(0)
 , _doc_rendering_hash(0)
-, _rerendering_delayed(false)
-, _partial_rerendering_enabled(false)
-, _partial_rerenderings_count(0)
-, _partial_rerendering_fake_node_style_hash(0)
-, _fragment_states(16)
-, _doc_pages(NULL)
-, _partial_footnotes(64)
+, _partial_rendering(new PartialRenderingState(this))
 #endif
 , lists(100)
 , _parsingDocFragmentIdx(-1)
@@ -4020,13 +4120,7 @@ ldomDocument::ldomDocument( ldomDocument & doc )
 , _page_width(doc._page_width)
 , _screen_height(doc._screen_height)
 , _screen_width(doc._screen_width)
-, _rerendering_delayed(false)
-, _partial_rerendering_enabled(false)
-, _partial_rerenderings_count(0)
-, _partial_rerendering_fake_node_style_hash(0)
-, _fragment_states(16)
-, _doc_pages(NULL)
-, _partial_footnotes(64)
+, _partial_rendering(new PartialRenderingState(this))
 #endif
 , _container(doc._container)
 , lists(100)
@@ -5041,6 +5135,9 @@ ldomDocument::~ldomDocument()
     _fonts.clear();
     fontMan->UnregisterDocumentFonts(_docIndex);
     ldomNode::unregisterDocument(this);
+#if BUILD_LITE!=1
+    delete _partial_rendering;
+#endif
 }
 
 #if BUILD_LITE!=1
@@ -5368,20 +5465,20 @@ bool ldomDocument::parseStyleSheet(lString32 cssFile)
     return parser.Parse(cssFile, _stylesheet);
 }
 
-// Support for partial rerendering
-bool ldomDocument::canBePartiallyRerendered() {
+// Support for partial rerendering (see PartialRenderingState above)
+bool PartialRenderingState::canBePartiallyRerendered() {
     // We only support documents with DocFragments (epub, chm), as we need a single set of concatenated
     // siblings to be able to do individual partial rerenderings without too much complexity.
     // FB2 unfortunately have 1 main <body> (containing <section>, that would each be interesting
     // to render partially) and up to 2 other <body> for footnotes (where each <section> contains
     // a single footnote). This DOM layout doesn't allow for easy rerendering.
     // For other formats like HTML, we wouldn't know what elements to use as fragments.
-    if ( !hasCacheFile() ) {
+    if ( !_doc->hasCacheFile() ) {
         // If no cache file, we won't be able to render in background
         // and reload from the cache file quickly.
         return false;
     }
-    ldomNode * node = getRootNode()->getChildNode(0);
+    ldomNode * node = _doc->getRootNode()->getChildNode(0);
     if ( node ) {
         // We need at least 2 <DocFragment> for partial rerenderings to have some benefit
         if ( node->getChildCount() >= 2 && node->getChildNode(0)->getNodeId() == el_DocFragment ) {
@@ -5394,20 +5491,20 @@ bool ldomDocument::canBePartiallyRerendered() {
     return false;
 }
 
-bool ldomDocument::enablePartialRerendering( bool enable ) {
-    if ( enable && !_partial_rerendering_enabled && canBePartiallyRerendered() && _rendered ) {
+bool PartialRenderingState::enablePartialRerendering( bool enable ) {
+    if ( enable && !_partial_rerendering_enabled && canBePartiallyRerendered() && _doc->_rendered ) {
         // This needs to be called after the document has been fully rendered once.
         _partial_rerendering_enabled = true;
         // Remember _nodeStyleHash as it was before enabling partial rendering, and keep using it.
         // If no rendering setting has changed (no partial rerendering needed), ldomDocument::render()
         // won't have done setCacheFileStale(false) and we can still save a valid cache with the DOM
         // and the initial full rendering infos.
-        _partial_rerendering_fake_node_style_hash = _nodeStyleHash;
+        _partial_rerendering_fake_node_style_hash = _doc->_nodeStyleHash;
         // Assume a full rendering has been done and no rerendering is needed at this point: update
         // hashes and compute our reference _doc_rendering_hash for things already rendered:
-        updateRenderContext();
+        _doc->updateRenderContext();
         // All DocFragments have been rendered by the full rendering
-        ldomNode * node = getRootNode()->getChildNode(0);
+        ldomNode * node = _doc->getRootNode()->getChildNode(0);
         int nb_docfragments = node->getChildCount();
         for (int idx = 0; idx < nb_docfragments; idx++) {
             ldomNode * docfragment = node->getChildNode(idx);
@@ -5424,12 +5521,12 @@ bool ldomDocument::enablePartialRerendering( bool enable ) {
         _rerendering_delayed = false;
         _fragment_states.clear();
         _partial_footnotes.clear();
-        _nodeStyleHash = 0; // have it recomputed
+        _doc->_nodeStyleHash = 0; // have it recomputed
         if ( did_some_partial_rerenderings ) {
             // Some partial rerenderings did happen: the rendering info
             // are inconsistent, a full rerendering is needed.
             // Be sure the next checkRenderContext() fails, so a full rererendering is done:
-            _hdr.render_style_hash = 0;
+            _doc->_hdr.render_style_hash = 0;
             // Disabling can't fail, so the return value would always be false, stating
             // it is disabled, which is a bit useless.
             // Have a returned value of true means a full rerendering is needed,
@@ -5440,27 +5537,16 @@ bool ldomDocument::enablePartialRerendering( bool enable ) {
     return _partial_rerendering_enabled;
 }
 
-// Calls fn(a) for each <a href> element inside 'top'
-template <typename Fn> static void forEachLink( ldomNode * node, Fn & fn ) {
-    if ( node->getNodeId() == el_a && node->hasAttribute(LXML_NS_ANY, attr_href) )
-        fn( node );
-    for ( int i=0; i < (int)node->getChildCount(); i++ ) {
-        ldomNode * child = node->getChildNode(i);
-        if ( child->isElement() )
-            forEachLink( child, fn );
-    }
-}
-
 // Save lines of footnotes met while rendering, relative to their node. With 'wanted'
 // (layoutFootNotes()), save only those: others may have been laid out without extensions.
-void ldomDocument::savePartialFootNotes( LVRendPageContext & context, LVHashTable<lUInt32, bool> * wanted ) {
+void PartialRenderingState::savePartialFootNotes( LVRendPageContext & context, LVHashTable<lUInt32, bool> * wanted ) {
     LVHashTable<lString32, LVFootNoteRef>::iterator it = context.getFootNotes().forwardIterator();
     LVHashTable<lString32, LVFootNoteRef>::pair * p;
     while ( (p = it.next()) ) {
         LVFootNote * note = p->value.get();
         if ( !note || note->empty() )
             continue; // a link to a footnote whose content was not met here
-        ldomNode * target = findElementById( p->key.c_str() );
+        ldomNode * target = _doc->findElementById( p->key.c_str() );
         ldomNode * fnode = target ? target->getInPageFootNoteNode() : NULL;
         if ( !fnode )
             continue;
@@ -5498,7 +5584,7 @@ void ldomDocument::savePartialFootNotes( LVRendPageContext & context, LVHashTabl
 
 // Give the footnotes linked from this DocFragment, but located in other DocFragments,
 // their content (saved by savePartialFootNotes()).
-void ldomDocument::addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment ) {
+void PartialRenderingState::addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment ) {
     context.setFootNotesOnly();
     LVHashTable<lUInt32, bool> seen( 64 );
     // Add the footnotes linked from those added too (nested footnotes), until no new one
@@ -5511,7 +5597,7 @@ void ldomDocument::addPartialFootNotes( LVRendPageContext & context, ldomNode * 
             LVFootNote * note = p->value.get();
             if ( !note || note->isActual() || !note->empty() )
                 continue; // its content was met here
-            ldomNode * target = findElementById( p->key.c_str() );
+            ldomNode * target = _doc->findElementById( p->key.c_str() );
             ldomNode * target_frag = target ? target->getParentDocFragment() : NULL;
             if ( !target_frag || target_frag == fragment )
                 continue;
@@ -5542,24 +5628,24 @@ void ldomDocument::addPartialFootNotes( LVRendPageContext & context, ldomNode * 
 }
 
 // Style a DocFragment, only once per rendering
-void ldomDocument::styleFragment( ldomNode * fragment ) {
+void PartialRenderingState::styleFragment( ldomNode * fragment ) {
     lUInt32 idx = fragment->getDataIndex();
     if ( _fragment_states.get( idx ) != FRAGMENT_TO_RENDER )
         return;
-    _renderedBlockCache.clear();
-    _stylesheet.push();
+    _doc->_renderedBlockCache.clear();
+    _doc->_stylesheet.push();
     // applyDocumentStyleSheet(); // not needed (should only do something on FB2)
     fragment->initNodeStyleRecursive(NULL); // (no callback)
-    _styleSheetCache.clear();
-    _stylesheet.pop();
+    _doc->_styleSheetCache.clear();
+    _doc->_stylesheet.pop();
     _fragment_states.set( idx, FRAGMENT_STYLED );
 }
 
 // Lay out only the 'targets' footnotes of 'fragment' to save their lines, without updating its pages.
 // Approximate until the full rerendering: ignores floats in other footnotes, and containers' list
 // markers, borders and backgrounds. Returns false (doing nothing) if 'fragment' must be rendered whole.
-bool ldomDocument::layoutFootNotes( ldomNode * fragment, LVArray<ldomNode *> & targets ) {
-    if ( !BLOCK_RENDERING(getRenderBlockRenderingFlags(), ENHANCED) )
+bool PartialRenderingState::layoutFootNotes( ldomNode * fragment, LVArray<ldomNode *> & targets ) {
+    if ( !BLOCK_RENDERING(_doc->getRenderBlockRenderingFlags(), ENHANCED) )
         return false; // with legacy rendering, laying out table cells changes their styles
     LVHashTable<lUInt32, bool> wanted( 64 );  // link targets and their ancestors
     for ( int i=0; i < targets.length(); i++ ) {
@@ -5577,17 +5663,17 @@ bool ldomDocument::layoutFootNotes( ldomNode * fragment, LVArray<ldomNode *> & t
     // Backup of this DocFragment's position, overwritten by the layout below
     lvdomElementFormatRec saved_rect = RenderRectAccessor( fragment );
 
-    _renderedBlockCache.clear();
+    _doc->_renderedBlockCache.clear();
     fragment->initNodeRendMethodRecursive();
     LVRendPageList pages; // (not used, but needed for footnotes to be handled)
-    LVRendPageContext context( &pages, _page_height, _def_font->getSize() );
+    LVRendPageContext context( &pages, _doc->_page_height, _doc->_def_font->getSize() );
     // Lay out at parent's absolute y so getAbsRect() (used by renderTable()) matches flow y.
     lvRect parent_rc;
     fragment->getParentNode()->getAbsRect( parent_rc );
-    renderBlockElement( context, fragment, 0, parent_rc.top, _page_width, _partial_rerendering_usable_left_overflow,
+    renderBlockElement( context, fragment, 0, parent_rc.top, _doc->_page_width, _partial_rerendering_usable_left_overflow,
                         _partial_rerendering_usable_right_overflow, REND_DIRECTION_UNSET, NULL,
-                        getRenderBlockRenderingFlags(), parent_rc.top, false, &wanted );
-    _renderedBlockCache.clear();
+                        _doc->getRenderBlockRenderingFlags(), parent_rc.top, false, &wanted );
+    _doc->_renderedBlockCache.clear();
     savePartialFootNotes( context, &wanted );
 
     // Restore this DocFragment's position so its current pages still map to it and trigger rendering.
@@ -5597,8 +5683,8 @@ bool ldomDocument::layoutFootNotes( ldomNode * fragment, LVArray<ldomNode *> & t
 
 // Lay out linked in-page footnotes in other DocFragments before rendering 'fragment' (as
 // rerendering an earlier one shifts it). Returns false if a target fragment is currently rendering.
-bool ldomDocument::prepareLinkedFootNotes( ldomNode * fragment ) {
-    if ( !getDocFlag(DOC_FLAG_ENABLE_FOOTNOTES) )
+bool PartialRenderingState::prepareLinkedFootNotes( ldomNode * fragment ) {
+    if ( !_doc->getDocFlag(DOC_FLAG_ENABLE_FOOTNOTES) )
         return true;
     bool complete = true;
     LVArray<ldomNode *> targets;
@@ -5613,7 +5699,7 @@ bool ldomDocument::prepareLinkedFootNotes( ldomNode * fragment ) {
         css_style_ref_t style = a->getStyle();
         if ( !style.isNull() && STYLE_HAS_CR_HINT(style, NOTEREF_IGNORE) )
             return;
-        ldomNode * target = findElementById( href.c_str() + 1 );
+        ldomNode * target = _doc->findElementById( href.c_str() + 1 );
         ldomNode * target_frag = target ? target->getParentDocFragment() : NULL;
         if ( !target_frag || target_frag == fragment )
             return;
@@ -5656,8 +5742,8 @@ bool ldomDocument::prepareLinkedFootNotes( ldomNode * fragment ) {
     return complete;
 }
 
-ldomNode * ldomDocument::getFootNoteDrawPosition( lUInt32 node_index, int start, int & doc_x, int & doc_y ) {
-    ldomNode * fnode = getTinyNode( node_index );
+ldomNode * PartialRenderingState::getFootNoteDrawPosition( lUInt32 node_index, int start, int & doc_x, int & doc_y ) {
+    ldomNode * fnode = _doc->getTinyNode( node_index );
     if ( !fnode || !fnode->isElement() )
         return NULL;
     ldomNode * frag = fnode->getParentDocFragment();
@@ -5680,16 +5766,16 @@ ldomNode * ldomDocument::getFootNoteDrawPosition( lUInt32 node_index, int start,
     fnode->getAbsRect( rc );
     doc_x = 0;
     doc_y = -( rc.top + start );
-    return getRootNode();
+    return _doc->getRootNode();
 }
 
-bool ldomDocument::partialRenderAt( int y ) {
+bool PartialRenderingState::partialRenderAt( int y ) {
     if ( !_partial_rerendering_enabled )
         return false;
     // The last DocFragment starting above y: y may be at its bottom, or between it and the next
     // one (collapsed margins), or past the last one; the first one if none
     ldomNode * frag = NULL;
-    ldomNode * body = getRootNode()->getChildCount() > 0 ? getRootNode()->getChildNode(0) : NULL;
+    ldomNode * body = _doc->getRootNode()->getChildCount() > 0 ? _doc->getRootNode()->getChildNode(0) : NULL;
     int nb = body && body->isElement() ? body->getChildCount() : 0;
     for ( int i=0; i < nb; i++ ) {
         ldomNode * child = body->getChildNode(i);
@@ -5704,7 +5790,7 @@ bool ldomDocument::partialRenderAt( int y ) {
     return frag ? partialRender( frag ) : false;
 }
 
-bool ldomDocument::partialRender( ldomNode * node ) {
+bool PartialRenderingState::partialRender( ldomNode * node ) {
     if ( _fragment_states.get(node->getDataIndex()) >= FRAGMENT_RENDERING ) {
         // Already rendered with the current settings, or being rendered
         return false;
@@ -5766,13 +5852,13 @@ bool ldomDocument::partialRender( ldomNode * node ) {
 
     // Init the rendering methods of this DocFragment and its content (styled by styleFragment()).
     // This clears the positions of its nodes: not before getting orig_rc.
-    _renderedBlockCache.clear();
+    _doc->_renderedBlockCache.clear();
     node->initNodeRendMethodRecursive();
 
     // Render this DocFragment, and build a new pages list (as if this DocFrament was a standalone document)
-    _renderedBlockCache.reduceSize(1); // Reduce size to save some checking and trashing time
+    _doc->_renderedBlockCache.reduceSize(1); // Reduce size to save some checking and trashing time
     LVRendPageList newpages;
-    LVRendPageContext context( &newpages, _page_height, _def_font->getSize() );
+    LVRendPageContext context( &newpages, _doc->_page_height, _doc->_def_font->getSize() );
     // When the book starts with a top margin (the collapsed top margins of the first DocFragment
     // and its first children), the full rendering has shifted down by that margin the parent of
     // all DocFragments (the top <body>, child of the root node). We render from the absolute y
@@ -5785,10 +5871,10 @@ bool ldomDocument::partialRender( ldomNode * node ) {
     // the ALLOW_PAGE_BREAK_WHEN_NO_CONTENT rendering flag, it would be ignored as at the start
     // of the document, and its collapsed top margin discarded at the top of its first page).
     bool starts_after_content = node->getNodeIndex() > 0;
-    renderBlockElement( context, node, 0, base_y, _page_width, _partial_rerendering_usable_left_overflow,
+    renderBlockElement( context, node, 0, base_y, _doc->_page_width, _partial_rerendering_usable_left_overflow,
                         _partial_rerendering_usable_right_overflow, REND_DIRECTION_UNSET, NULL,
-                        getRenderBlockRenderingFlags(), parent_y, starts_after_content );
-    _renderedBlockCache.restoreSize(); // Restore original cache size
+                        _doc->getRenderBlockRenderingFlags(), parent_y, starts_after_content );
+    _doc->_renderedBlockCache.restoreSize(); // Restore original cache size
     savePartialFootNotes( context ); // (rendered at absolute y)
     addPartialFootNotes( context, node );
     context.Finalize(); // build the new pages
@@ -5847,6 +5933,32 @@ bool ldomDocument::partialRender( ldomNode * node ) {
     // a cache save, and will soon reload the document from that new cache.
 }
 
+// Access from ldomDocument
+bool ldomDocument::canBePartiallyRerendered() {
+    return _partial_rendering->canBePartiallyRerendered();
+}
+bool ldomDocument::enablePartialRerendering( bool enable ) {
+    return _partial_rendering->enablePartialRerendering( enable );
+}
+bool ldomDocument::isPartialRerenderingEnabled() {
+    return _partial_rendering->isPartialRerenderingEnabled();
+}
+lUInt32 ldomDocument::getPartialRerenderingsCount() {
+    return _partial_rendering->getPartialRerenderingsCount();
+}
+bool ldomDocument::isRerenderingDelayed( bool reset ) {
+    return _partial_rendering->isRerenderingDelayed( reset );
+}
+bool ldomDocument::partialRender( ldomNode * node ) {
+    return _partial_rendering->partialRender( node );
+}
+bool ldomDocument::partialRenderAt( int y ) {
+    return _partial_rendering->partialRenderAt( y );
+}
+ldomNode * ldomDocument::getFootNoteDrawPosition( lUInt32 node_index, int start, int & doc_x, int & doc_y ) {
+    return _partial_rendering->getFootNoteDrawPosition( node_index, start, doc_x, doc_y );
+}
+
 bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback, int width, int dy,
                            bool showCover, int y0, font_ref_t def_font, int def_interline_space,
                            CRPropRef props, int usable_left_overflow, int usable_right_overflow )
@@ -5878,11 +5990,10 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
     bool was_just_rendered_from_cache = _just_rendered_from_cache; // cleared by checkRenderContext()
     if ( !checkRenderContext() ) {
         // Remember these, in case we later do partial rerenderings
-        _partial_rerendering_usable_left_overflow = usable_left_overflow;
-        _partial_rerendering_usable_right_overflow = usable_right_overflow;
+        _partial_rendering->setUsableOverflows( usable_left_overflow, usable_right_overflow );
 
         // If partial rerendering enabled, we won't do more than this. The work will happen at drawing time.
-        if ( _rendered && _partial_rerendering_enabled && !was_just_rendered_from_cache ) {
+        if ( _rendered && isPartialRerenderingEnabled() && !was_just_rendered_from_cache ) {
             // We need the document to be once fully renderered to be able to do partial rerenderings
             // of fragments. (Not if was_just_rendered_from_cache, as if checkRenderContext() detected
             // this cache is invalid, we want to have a full rerendering.)
@@ -5912,15 +6023,7 @@ bool ldomDocument::render( LVRendPageList * pages, LVDocViewCallback * callback,
 
             // Save rendering settings and hash, so a next checkRenderContext() can notice any new change
             updateRenderContext();
-            // Forget the partial renderings and their footnotes: going back to earlier settings (ie. rotating
-            // back) gives the same _doc_rendering_hash, but these footnotes may have been laid out since.
-            _fragment_states.clear();
-            _partial_footnotes.clear();
-            // Let frontend know some partial rerenderings is needed, so it can trigger drawing
-            // of the current page and get the current DocFragment partially rerendered.
-            _rerendering_delayed = true;
-            // A partial rerendering will update LVDocView's m_pages in-place: keep it reachable.
-            _doc_pages = pages;
+            _partial_rendering->settingsChanged( pages );
             // Pretend to LVDocView::Render() that no rerendering was done, to avoid some of its work
             return false;
         }
@@ -19826,7 +19929,7 @@ void ldomDocument::updateRenderContext()
     int dx = _page_width;
     int dy = _page_height;
     _nodeStyleHash = 0; // force recalculation by calcStyleHash()
-    lUInt32 styleHash = calcStyleHash(_rendered, _partial_rerendering_fake_node_style_hash);
+    lUInt32 styleHash = calcStyleHash(_rendered, _partial_rendering->getFakeNodeStyleHash());
     lUInt32 stylesheetHash = (((_ua_stylesheet.getHash() * 31) + calcHash(_def_style))*31 + calcHash(_def_font))*31 + getFontFamilyFontsHash();
     //calcStyleHash( getRootNode(), styleHash );
     _hdr.render_style_hash = styleHash;
@@ -19856,7 +19959,7 @@ bool ldomDocument::checkRenderContext()
     int dx = _page_width;
     int dy = _page_height;
     // printf("checkRenderContext: _nodeStyleHash before %x\n", _nodeStyleHash);
-    lUInt32 styleHash = calcStyleHash(_rendered, _partial_rerendering_fake_node_style_hash);
+    lUInt32 styleHash = calcStyleHash(_rendered, _partial_rendering->getFakeNodeStyleHash());
     lUInt32 stylesheetHash = (((_ua_stylesheet.getHash() * 31) + calcHash(_def_style))*31 + calcHash(_def_font))*31 + getFontFamilyFontsHash();
     //calcStyleHash( getRootNode(), styleHash );
     // printf("checkRenderContext: _nodeStyleHash after  %x\n", _nodeStyleHash);

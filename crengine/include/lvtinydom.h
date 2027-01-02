@@ -906,6 +906,7 @@ struct ldomNode
     friend class RenderRectAccessor;
     friend class NodeImageProxy;
     friend class ldomDocument;
+    friend class PartialRenderingState;
 
 private:
 
@@ -2732,8 +2733,11 @@ public:
     }
 };
 
+class PartialRenderingState;
+
 class ldomDocument : public lxmlDocBase
 {
+    friend class PartialRenderingState;
     friend class ldomDocumentWriter;
     friend class ldomDocumentWriterFilter;
 private:
@@ -2755,46 +2759,7 @@ private:
     ldomXRangeList _selections;
     lUInt32 _doc_rendering_hash;
 
-    // Support for partial rerendering
-    bool _rerendering_delayed; // when render props changed, but no rerendering yet (can be reset by frontend once dealt with)
-    bool _partial_rerendering_enabled; // toggable by frontend
-    int  _partial_rerendering_usable_left_overflow;
-    int  _partial_rerendering_usable_right_overflow;
-    lUInt32 _partial_rerenderings_count;
-    lUInt32 _partial_rerendering_fake_node_style_hash;
-    // state of each DocFragment (by dataIndex); cleared by render() when rendering settings change
-    enum {
-        FRAGMENT_TO_RENDER = 0, // (default when not in the table)
-        FRAGMENT_STYLED,        // styles are up to date, but still to be rendered
-        FRAGMENT_RENDERING,     // may ask for others to be rendered first, to show their footnotes
-        FRAGMENT_RENDERED
-    };
-    LVHashTable<lUInt32, int> _fragment_states;
-    LVRendPageList * _doc_pages; // pointer to LVDocView's m_pages
-    // In-page footnotes saved when partially rerendering a DocFragment, to show in other
-    // DocFragments linking to them. Forgotten when _fragment_states is cleared.
-    struct PartialFootNote {
-        lString32Collection ids;     // all the ids targetting this footnote
-        struct Line { int start, height, flags; };
-        LVArray<Line> lines;         // with start relative to the footnote node top
-        lString32Collection link_ids; // ids linked from its lines (nested footnotes)...
-        LVArray<int> link_lines;      // ... and the index of the line holding each of them
-        int parent_x;                // absolute x of the parent of the footnote node
-        bool laid_out_alone;         // by layoutFootNotes(), its DocFragment not being rendered
-        PartialFootNote() : parent_x(0), laid_out_alone(false) {}
-    };
-    // mapping of footnote node (with -cr-hint: footnote-inpage) dataIndex to its content
-    LVHashTable<lUInt32, PartialFootNote *, true> _partial_footnotes;
-    void styleFragment( ldomNode * fragment );
-    void savePartialFootNotes( LVRendPageContext & context, LVHashTable<lUInt32, bool> * wanted=NULL );
-    void addPartialFootNotes( LVRendPageContext & context, ldomNode * fragment );
-    bool prepareLinkedFootNotes( ldomNode * fragment );
-    bool layoutFootNotes( ldomNode * fragment, LVArray<ldomNode *> & targets );
-public:
-    /// For partial rerendering: the node to draw (with DrawDocument()), and the doc_x/doc_y for
-    /// it, to draw a page footnote located in the node 'node_index' ('start' relative to its top)
-    ldomNode * getFootNoteDrawPosition( lUInt32 node_index, int start, int & doc_x, int & doc_y );
-private:
+    PartialRenderingState * _partial_rendering; // support for partial rerendering (see lvtinydom.cpp)
 #endif
 
     lString32 _docStylesheetFileName;
@@ -3005,23 +2970,16 @@ public:
     // Support for partial rerendering
     bool canBePartiallyRerendered();
     bool enablePartialRerendering( bool enable );
-    bool isPartialRerenderingEnabled() {
-        return _partial_rerendering_enabled;
-    }
-    lUInt32 getPartialRerenderingsCount() {
-        return _partial_rerenderings_count;
-    }
-    bool isRerenderingDelayed( bool reset=false ) {
-        bool rerendering_delayed = _rerendering_delayed;
-        if ( _rerendering_delayed && reset ) {
-            _rerendering_delayed = false;
-        }
-        return rerendering_delayed;
-    }
+    bool isPartialRerenderingEnabled();
+    lUInt32 getPartialRerenderingsCount();
+    bool isRerenderingDelayed( bool reset=false );
     bool partialRender( ldomNode * node );
     /// Partially rerender (if needed) the DocFragment holding the absolute y 'y', or ending
     /// just before it (ie. for a page with only footnotes, at the bottom of a DocFragment)
     bool partialRenderAt( int y );
+    /// For partial rerendering: the node to draw (with DrawDocument()), and the doc_x/doc_y for
+    /// it, to draw a page footnote located in the node 'node_index' ('start' relative to its top)
+    ldomNode * getFootNoteDrawPosition( lUInt32 node_index, int start, int & doc_x, int & doc_y );
 #endif
     /// create xpointer from pointer string
     ldomXPointer createXPointer( const lString32 & xPointerStr );
